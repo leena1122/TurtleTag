@@ -26,6 +26,7 @@ setup(
         'console_scripts': [
             'game_node = tag_game.game_node:main',
             'mock_range = tag_game.mock_range_publisher:main',
+            'path_planning_node = tag_game.path_planning_node:main',
         ],
     },
 )
