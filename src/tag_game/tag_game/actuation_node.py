@@ -34,7 +34,7 @@ import math
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, DurabilityPolicy
+from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from std_msgs.msg import String
 from geometry_msgs.msg import Twist
@@ -54,7 +54,7 @@ def yaw_from_quaternion(x, y, z, w):
     return math.atan2(siny_cosp, cosy_cosp)
 
 
-def point_offset_control(x, y, theta, xd, yd, xd_dot, yd_dot, k1, k2, l):
+def point_offset_control(x, y, theta, xd, yd, xd_dot, yd_dot, k1, k2, offset):
     """
     Point-offset tracking law (Lab 8, eq. 21).
 
@@ -62,9 +62,9 @@ def point_offset_control(x, y, theta, xd, yd, xd_dot, yd_dot, k1, k2, l):
     """
     c, s = math.cos(theta), math.sin(theta)
 
-    # controlled point l ahead of the wheel axle
-    a = x + l * c
-    b = y + l * s
+    # controlled point `offset` ahead of the wheel axle
+    a = x + offset * c
+    b = y + offset * s
 
     # desired velocity of point: feedforward + proportional correction
     ux = xd_dot + k1 * (xd - a)
@@ -72,7 +72,7 @@ def point_offset_control(x, y, theta, xd, yd, xd_dot, yd_dot, k1, k2, l):
 
     # invert decoupling matrix A(theta)
     v = c * ux + s * uy
-    omega = (-s * ux + c * uy) / l
+    omega = (-s * ux + c * uy) / offset
     return v, omega
 
 
@@ -138,7 +138,7 @@ class ActuationNode(Node):
         self.declare_parameter("v_max", 0.2)           # m/s (burger cap ~0.22)
         self.declare_parameter("w_max", 2.0)           # rad/s (burger cap ~2.84)
         self.declare_parameter("plan_timeout", 0.5)    # s before a plan counts as stale
-        self.declare_parameter("stop_dist", 0.15)      # m, lidar collision guard
+        self.declare_parameter("stop_dist", 0.25)      # m, lidar guard; must be > scan.range_min
         self.declare_parameter("guard_half_angle", 0.52)  # rad (~30 deg) each side of front
         self.declare_parameter("odom_frame", "odom")
         self.declare_parameter("base_frame", "base_footprint")
@@ -148,7 +148,7 @@ class ActuationNode(Node):
         self.control_hz = g("control_hz").value
         self.k1 = g("k1").value
         self.k2 = g("k2").value
-        self.l = g("l").value
+        self.offset = g("l").value
         self.v_max = g("v_max").value
         self.w_max = g("w_max").value
         self.plan_timeout = g("plan_timeout").value
@@ -168,7 +168,10 @@ class ActuationNode(Node):
         self.create_subscription(String, f"{self.bot}/role", self.on_role, latched)
         self.create_subscription(String, "game/state", self.on_state, latched)
         self.create_subscription(Path, f"{self.bot}/plan", self.on_plan, 10)
-        self.create_subscription(LaserScan, f"{self.bot}/scan", self.on_scan, 10)
+        # sensor-data QoS (best effort) receives from both reliable and best-effort publishers
+        self.create_subscription(
+            LaserScan, f"{self.bot}/scan", self.on_scan, qos_profile_sensor_data
+        )
 
         # TF
         self.tf_buffer = tf2_ros.Buffer()
@@ -232,6 +235,14 @@ class ActuationNode(Node):
             )
             return True
 
+        if self.stop_dist <= scan.range_min:
+            # readings this close are discarded as invalid, so the guard could never fire
+            self.get_logger().warn(
+                f"stop_dist ({self.stop_dist} m) <= lidar range_min ({scan.range_min} m); "
+                f"raise stop_dist or the collision guard does nothing.",
+                throttle_duration_sec=10.0,
+            )
+
         for i, r in enumerate(scan.ranges):
             # skip inf / nan / out-of-range (the LDS reports 0.0 for "no return")
             if not math.isfinite(r) or r < scan.range_min or r > scan.range_max:
@@ -273,14 +284,54 @@ class ActuationNode(Node):
 
     # control loop
     def tick(self):
-        # TODO 1: if not should_move() or not plan_is_fresh(): stop(); return
-        # TODO 2: pose = get_pose(); if None: stop(); return
-        # TODO 3: unpack self.plan into times / xs / ys, sample at the current time
-        # TODO 4: v, omega = point_offset_control(...)
-        # TODO 5: v, omega = clamp_twist(...)
-        # TODO 6: if v > 0 and obstacle_ahead(): v = 0.0
-        # TODO 7: publish_cmd(v, omega)
-        self.stop()
+        # 1. game gate + fresh plan
+        if not self.should_move() or not self.plan_is_fresh():
+            self.stop()
+            return
+
+        # the plan must be in the frame we look the pose up in
+        plan_frame = self.plan.header.frame_id
+        if plan_frame and plan_frame != self.odom_frame:
+            self.get_logger().warn(
+                f"plan is in '{plan_frame}', expected '{self.odom_frame}'; stopping.",
+                throttle_duration_sec=2.0,
+            )
+            self.stop()
+            return
+
+        # 2. current pose
+        pose = self.get_pose()
+        if pose is None:
+            self.stop()
+            return
+        x, y, theta = pose
+
+        # 3. target point (and its velocity) on the plan at the current time
+        times = [Time.from_msg(p.header.stamp).nanoseconds * 1e-9 for p in self.plan.poses]
+        xs = [p.pose.position.x for p in self.plan.poses]
+        ys = [p.pose.position.y for p in self.plan.poses]
+        timed = len(times) > 1 and all(t1 > t0 for t0, t1 in zip(times, times[1:]))
+        if timed:
+            now = self.get_clock().now().nanoseconds * 1e-9
+            xd, yd, xd_dot, yd_dot = sample_plan(times, xs, ys, now)
+        else:
+            # no usable timestamps: treat the last pose as a goal point, no feedforward
+            xd, yd, xd_dot, yd_dot = xs[-1], ys[-1], 0.0, 0.0
+
+        # 4. tracking law
+        v, omega = point_offset_control(
+            x, y, theta, xd, yd, xd_dot, yd_dot, self.k1, self.k2, self.offset
+        )
+
+        # 5. speed limits
+        v, omega = clamp_twist(v, omega, self.v_max, self.w_max)
+
+        # 6. collision guard (only blocks forward motion; turning is still allowed)
+        if v > 0.0 and self.obstacle_ahead():
+            v = 0.0
+
+        # 7. send it
+        self.publish_cmd(v, omega)
 
 
 def main(args=None):
@@ -298,6 +349,3 @@ def main(args=None):
 
 if __name__ == "__main__":
     main()
-
-
-

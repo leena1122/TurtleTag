@@ -17,7 +17,7 @@ Publishes:
   <bot_a>/role   (std_msgs/String)  "pursuer" | "evader" | "idle"
   <bot_b>/role   (std_msgs/String)  "pursuer" | "evader" | "idle"
   game/tag_event (std_msgs/String)  fires the instant a tag lands
-  game/score     (std_msgs/String)  e.g. "tb1:3 tb2:1"
+  game/score     (std_msgs/String)  e.g. "tyler:3 tb2:1"
 
 """
 
@@ -43,9 +43,9 @@ class GameNode(Node):
         super().__init__("game_node")
 
         # parameters
-        self.declare_parameter("bot_a", "tb1")
+        self.declare_parameter("bot_a", "tyler")
         self.declare_parameter("bot_b", "tb2")
-        self.declare_parameter("first_pursuer", "tb1")
+        self.declare_parameter("first_pursuer", "tyler")
         self.declare_parameter("tag_radius", 0.4)          # meters
         self.declare_parameter("hold_sec", 3.0)            # head start after start / each tag
         self.declare_parameter("tick_hz", 20.0)            # state-machine rate

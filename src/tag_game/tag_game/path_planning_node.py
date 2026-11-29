@@ -28,7 +28,7 @@ from std_msgs.msg import String
 # Global configuration
 # ---------------------------------------------------------------- #
 
-ROBOT_ID = "tb1"
+ROBOT_ID = "tyler"
 
 # Initial robot pose in the arena frame.
 # Must match the configuration in sense_opponent.py.
