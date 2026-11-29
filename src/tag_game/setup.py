@@ -27,6 +27,7 @@ setup(
             'game_node = tag_game.game_node:main',
             'mock_range = tag_game.mock_range_publisher:main',
             'actuation_node = tag_game.actuation_node:main',
+            'path_planning_node = tag_game.path_planning_node:main',
         ],
     },
 )
