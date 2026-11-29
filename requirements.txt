@@ -1,0 +1,18 @@
+# Python (pip) dependencies for TurtleTag.
+#
+# ROS 2 packages (rclpy, std_msgs, geometry_msgs, nav_msgs, sensor_msgs, tf2_ros,
+# cv_bridge, ...) are NOT pip packages. They come from the ROS 2 Humble install
+# (the ros2 distrobox on the lab machines) and are declared in package.xml.
+#
+# On a lab machine, create the venv so it can still see ROS's packages:
+#   python3 -m venv --system-site-packages bianbian
+#   source bianbian/bin/activate
+#   pip install -r requirements.txt
+#
+# numpy is kept below 2.0 because ROS Humble's Python packages (e.g. cv_bridge,
+# tf_transformations) are built against numpy 1.x.
+
+numpy>=1.21,<2
+scipy
+matplotlib
+transforms3d
