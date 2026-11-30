@@ -81,10 +81,10 @@ class PathPlanningNode(Node):
         game_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
 
         self.create_subscription(
-            Odometry, f'/{self.bot}/odom', self.pose_callback,
+            Odometry, 'odom', self.pose_callback,
             qos_profile_sensor_data)
         self.create_subscription(
-            PointStamped, f'/{self.bot}/opponent_position',
+            PointStamped, 'opponent_position',
             self.opponent_callback, 10)
         self.create_subscription(
             String, '/game/state', self.game_state_callback, game_qos)

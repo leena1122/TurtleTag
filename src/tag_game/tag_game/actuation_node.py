@@ -13,13 +13,13 @@ Subscribes:
   <bot>/role  (std_msgs/String)        "pursuer" | "evader" | "idle"  (latched, from game_node)
   game/state  (std_msgs/String)        IDLE | HOLD | PLAYING | TAG | GAME_OVER | ERROR  (latched)
   <bot>/plan  (nav_msgs/Path)          timestamped waypoints in the odom frame, from the planner
-  <bot>/scan  (sensor_msgs/LaserScan)  lidar, used only as a collision guard
+  scan        (sensor_msgs/LaserScan)  lidar, used only as a collision guard
 
 TF:
   odom -> base_footprint               robot pose (x, y, yaw)
 
 Publishes:
-  <bot>/cmd_vel  (geometry_msgs/Twist)  linear.x = v, angular.z = omega
+  cmd_vel        (geometry_msgs/Twist)  linear.x = v, angular.z = omega
 
 Moves only when state == PLAYING, or state == HOLD and role == "evader".
 Every other case publishes a zero Twist.
@@ -162,7 +162,8 @@ class ActuationNode(Node):
         latched.durability = DurabilityPolicy.TRANSIENT_LOCAL
 
         # publishers
-        self.pub_cmd = self.create_publisher(Twist, f"{self.bot}/cmd_vel", 10)
+        # cmd_vel / scan are the robot's own topics (plain names from bringup, not namespaced)
+        self.pub_cmd = self.create_publisher(Twist, "cmd_vel", 10)
 
         # subscribers (callbacks only store the latest message)
         self.create_subscription(String, f"{self.bot}/role", self.on_role, latched)
@@ -170,7 +171,7 @@ class ActuationNode(Node):
         self.create_subscription(Path, f"{self.bot}/plan", self.on_plan, 10)
         # sensor-data QoS (best effort) receives from both reliable and best-effort publishers
         self.create_subscription(
-            LaserScan, f"{self.bot}/scan", self.on_scan, qos_profile_sensor_data
+            LaserScan, "scan", self.on_scan, qos_profile_sensor_data
         )
 
         # TF
@@ -229,8 +230,8 @@ class ActuationNode(Node):
         scan = self.scan
         if scan is None:
             self.get_logger().warn(
-                f"no scan on {self.bot}/scan yet; blocking forward motion "
-                f"(check the topic name and its QoS).",
+                "no scan on 'scan' yet; blocking forward motion "
+                "(check the topic name and its QoS).",
                 throttle_duration_sec=2.0,
             )
             return True
