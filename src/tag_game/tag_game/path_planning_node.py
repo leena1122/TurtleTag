@@ -59,7 +59,7 @@ class PathPlanningNode(Node):
     def __init__(self):
         super().__init__('path_planning_node')
 
-        self.declare_parameter('bot_name', 'tb1')
+        self.declare_parameter('bot_name', 'tyler')
         self.declare_parameter('odom_frame', 'odom')
         self.declare_parameter('robot_start_x', ROBOT_START_X)
         self.declare_parameter('robot_start_y', ROBOT_START_Y)
@@ -81,10 +81,10 @@ class PathPlanningNode(Node):
         game_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
 
         self.create_subscription(
-            Odometry, f'/{self.bot}/odom', self.pose_callback,
+            Odometry, 'odom', self.pose_callback,
             qos_profile_sensor_data)
         self.create_subscription(
-            PointStamped, f'/{self.bot}/opponent_position',
+            PointStamped, 'opponent_position',
             self.opponent_callback, 10)
         self.create_subscription(
             String, '/game/state', self.game_state_callback, game_qos)

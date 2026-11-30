@@ -42,13 +42,13 @@ from sensor_msgs.msg import LaserScan
 # --------------------------------------------------------------------------- #
 
 # Arena size (meters). Arena spans x in [0, ARENA_WIDTH], y in [0, ARENA_HEIGHT].
-ARENA_WIDTH = 4.0
-ARENA_LENGTH = 4.0
+ARENA_WIDTH = 2.0     # TEST: small arena centered on the robot (was 4.0)
+ARENA_LENGTH = 2.0    # TEST: (was 4.0)
 
 # Where this TurtleBot is placed relative to the arena boundaries (arena frame),
 # i.e. its pose at the moment its odometry reads (0, 0, 0).
-ROBOT_START_X = 0.5      # meters from the x = 0 boundary
-ROBOT_START_Y = 0.5      # meters from the y = 0 boundary
+ROBOT_START_X = 1.0      # meters from the x = 0 boundary  (TEST: was 0.5)
+ROBOT_START_Y = 1.0      # meters from the y = 0 boundary  (TEST: was 0.5)
 ROBOT_START_YAW = 0.0    # radians, heading relative to the arena +x axis
 
 # Each arena boundary is pulled inward by this much before filtering. Without
