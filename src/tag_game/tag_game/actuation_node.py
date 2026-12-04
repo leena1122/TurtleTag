@@ -62,7 +62,7 @@ def point_offset_control(x, y, theta, xd, yd, xd_dot, yd_dot, k1, k2, offset):
     """
     c, s = math.cos(theta), math.sin(theta)
 
-    # controlled point `offset` ahead of the wheel axself.scanle
+    # controlled point `offset` ahead of the wheel axle
     a = x + offset * c
     b = y + offset * s
 
