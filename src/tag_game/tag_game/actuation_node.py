@@ -62,7 +62,7 @@ def point_offset_control(x, y, theta, xd, yd, xd_dot, yd_dot, k1, k2, offset):
     """
     c, s = math.cos(theta), math.sin(theta)
 
-    # controlled point `offset` ahead of the wheel axle
+    # controlled point `offset` ahead of the wheel axself.scanle
     a = x + offset * c
     b = y + offset * s
 
@@ -138,7 +138,7 @@ class ActuationNode(Node):
         self.declare_parameter("v_max", 0.2)           # m/s (burger cap ~0.22)
         self.declare_parameter("w_max", 2.0)           # rad/s (burger cap ~2.84)
         self.declare_parameter("plan_timeout", 0.5)    # s before a plan counts as stale
-        self.declare_parameter("stop_dist", 0.25)      # m, lidar guard; must be > scan.range_min
+        self.declare_parameter("stop_dist", 0.05)      # m, lidar guard; must be > scan.range_min
         self.declare_parameter("guard_half_angle", 0.52)  # rad (~30 deg) each side of front
         self.declare_parameter("odom_frame", "odom")
         self.declare_parameter("base_frame", "base_footprint")

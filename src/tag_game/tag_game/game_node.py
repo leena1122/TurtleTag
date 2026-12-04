@@ -46,7 +46,7 @@ class GameNode(Node):
         self.declare_parameter("bot_a", "tyler")
         self.declare_parameter("bot_b", "tb2")
         self.declare_parameter("first_pursuer", "tyler")
-        self.declare_parameter("tag_radius", 0.4)          # meters
+        self.declare_parameter("tag_radius", 0.25)         # meters
         self.declare_parameter("hold_sec", 3.0)            # head start after start / each tag
         self.declare_parameter("tick_hz", 20.0)            # state-machine rate
         self.declare_parameter("range_timeout_sec", 1.0)   # watcher on sensing

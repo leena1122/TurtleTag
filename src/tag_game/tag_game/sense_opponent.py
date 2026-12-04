@@ -36,19 +36,20 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
+from std_msgs.msg import Float32
 
 # --------------------------------------------------------------------------- #
 # Global configuration
 # --------------------------------------------------------------------------- #
 
 # Arena size (meters). Arena spans x in [0, ARENA_WIDTH], y in [0, ARENA_HEIGHT].
-ARENA_WIDTH = 2.0     # TEST: small arena centered on the robot (was 4.0)
-ARENA_LENGTH = 2.0    # TEST: (was 4.0)
+ARENA_WIDTH = 1.0 # TEST: small arena centered on the robot (was 4.0)
+ARENA_LENGTH = 1.0    # TEST: (was 4.0)
 
 # Where this TurtleBot is placed relative to the arena boundaries (arena frame),
 # i.e. its pose at the moment its odometry reads (0, 0, 0).
-ROBOT_START_X = 1.0      # meters from the x = 0 boundary  (TEST: was 0.5)
-ROBOT_START_Y = 1.0      # meters from the y = 0 boundary  (TEST: was 0.5)
+ROBOT_START_X = 0.5      # meters from the x = 0 boundary  (TEST: was 0.5)
+ROBOT_START_Y = 0.5     # meters from the y = 0 boundary  (TEST: was 0.5)
 ROBOT_START_YAW = 0.0    # radians, heading relative to the arena +x axis
 
 # Each arena boundary is pulled inward by this much before filtering. Without
@@ -76,8 +77,9 @@ class OpponentDetector(Node):
             Odometry, POSE_TOPIC, self._pose_callback, qos_profile_sensor_data)
         self.create_subscription(
             LaserScan, SCAN_TOPIC, self._scan_callback, qos_profile_sensor_data)
-        self._publisher = self.create_publisher(
-            PointStamped, OPPONENT_TOPIC, 10)
+        self._publisher = self.create_publisher(PointStamped, OPPONENT_TOPIC, 10)
+        self.range_publisher = self.create_publisher(Float32, "range_to_opponent", 10)
+        
 
     # ------------------------------------------------------------------ #
     # Own pose -> arena frame
@@ -139,6 +141,13 @@ class OpponentDetector(Node):
         out.point.y = float(np.median(ys))
         out.point.z = 0.0
         self._publisher.publish(out)
+
+        # Publish ranges
+        dist = np.hypot(
+            out.point.x - robot_x,
+            out.point.y - robot_y
+        )
+        self.range_publisher.publish(Float32(data=float(dist)))
 
 
 def main(args=None):
