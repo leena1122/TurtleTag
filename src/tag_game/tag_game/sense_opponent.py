@@ -48,8 +48,8 @@ ARENA_LENGTH = 1.0    # TEST: (was 4.0)
 
 # Where this TurtleBot is placed relative to the arena boundaries (arena frame),
 # i.e. its pose at the moment its odometry reads (0, 0, 0).
-ROBOT_START_X = 0.5      # meters from the x = 0 boundary  (TEST: was 0.5)
-ROBOT_START_Y = 0.5     # meters from the y = 0 boundary  (TEST: was 0.5)
+ROBOT_START_X = 0.15      # meters from the x = 0 boundary  (TEST: was 0.5)
+ROBOT_START_Y = 0.15     # meters from the y = 0 boundary  (TEST: was 0.5)
 ROBOT_START_YAW = 0.0    # radians, heading relative to the arena +x axis
 
 # Each arena boundary is pulled inward by this much before filtering. Without
@@ -71,7 +71,7 @@ class OpponentDetector(Node):
 
         # Init _pose
         self._pose = None
-
+        self._pose_rx_time = None
         # Create subscribers/publishers
         self.create_subscription(
             Odometry, POSE_TOPIC, self._pose_callback, qos_profile_sensor_data)
@@ -79,7 +79,6 @@ class OpponentDetector(Node):
             LaserScan, SCAN_TOPIC, self._scan_callback, qos_profile_sensor_data)
         self._publisher = self.create_publisher(PointStamped, OPPONENT_TOPIC, 10)
         self.range_publisher = self.create_publisher(Float32, "range_to_opponent", 10)
-        
 
     # ------------------------------------------------------------------ #
     # Own pose -> arena frame
@@ -95,16 +94,12 @@ class OpponentDetector(Node):
         x = ROBOT_START_X + c * p.x - s * p.y
         y = ROBOT_START_Y + s * p.x + c * p.y
         self._pose = (x, y, ROBOT_START_YAW + yaw_odom)
+        self._pose_rx_time = self.get_clock().now()
 
     # ------------------------------------------------------------------ #
     # Lidar -> opponent position
     # ------------------------------------------------------------------ #
     def _scan_callback(self, scan: LaserScan):
-        if self._pose is None:
-            return  # can't place the scan in the arena without a pose yet
-
-        robot_x, robot_y, robot_yaw = self._pose
-
         ## Clean up Lidar Data
         # ranges: distance measurements of lidar data
         # angles: angles of measurements relative to heading
@@ -115,6 +110,17 @@ class OpponentDetector(Node):
                  & (ranges <= scan.range_max))
         ranges = ranges[valid]
         angles = angles[valid]
+
+        if ranges.size == 0:
+            return  # no usable scan; downstream freshness watchdog stops motion
+
+        # Opponent detection requires current odometry.
+        if self._pose is None or self._pose_rx_time is None:
+            return
+        age = (self.get_clock().now() - self._pose_rx_time).nanoseconds * 1e-9
+        if not 0.0 <= age <= 0.5 or not all(map(math.isfinite, self._pose)):
+            return
+        robot_x, robot_y, robot_yaw = self._pose
 
         # Robot frame -> arena frame
         world_angles = robot_yaw + angles

@@ -5,7 +5,7 @@ actuation_node.py -- the driver for one TurtleBot in Robot Tag.
 This node turns the planner's path into wheel commands. It only moves when the
 game allows this bot to move, tracks the path with a point-offset controller,
 and publishes a zero velocity whenever anything looks wrong (stale plan, no pose,
-obstacle too close).
+invalid tracking input).
 
 Interfaces
 ----------
@@ -13,7 +13,6 @@ Subscribes:
   <bot>/role  (std_msgs/String)        "pursuer" | "evader" | "idle"  (latched, from game_node)
   game/state  (std_msgs/String)        IDLE | HOLD | PLAYING | TAG | GAME_OVER | ERROR  (latched)
   <bot>/plan  (nav_msgs/Path)          timestamped waypoints in the odom frame, from the planner
-  scan        (sensor_msgs/LaserScan)  lidar, used only as a collision guard
 
 TF:
   odom -> base_footprint               robot pose (x, y, yaw)
@@ -21,7 +20,8 @@ TF:
 Publishes:
   cmd_vel        (geometry_msgs/Twist)  linear.x = v, angular.z = omega
 
-Moves only when state == PLAYING, or state == HOLD and role == "evader".
+Tracks planner-approved paths only; obstacle decisions belong to the planner.
+Moves only with a valid role in PLAYING, or as evader in HOLD.
 Every other case publishes a zero Twist.
 
 Interface design and this description were drafted with help from Claude
@@ -34,12 +34,11 @@ import math
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import QoSProfile, DurabilityPolicy
 from rclpy.time import Time
 from std_msgs.msg import String
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Path
-from sensor_msgs.msg import LaserScan
 import tf2_ros
 
 
@@ -138,8 +137,6 @@ class ActuationNode(Node):
         self.declare_parameter("v_max", 0.2)           # m/s (burger cap ~0.22)
         self.declare_parameter("w_max", 2.0)           # rad/s (burger cap ~2.84)
         self.declare_parameter("plan_timeout", 0.5)    # s before a plan counts as stale
-        self.declare_parameter("stop_dist", 0.05)      # m, lidar guard; must be > scan.range_min
-        self.declare_parameter("guard_half_angle", 0.52)  # rad (~30 deg) each side of front
         self.declare_parameter("odom_frame", "odom")
         self.declare_parameter("base_frame", "base_footprint")
 
@@ -152,8 +149,6 @@ class ActuationNode(Node):
         self.v_max = g("v_max").value
         self.w_max = g("w_max").value
         self.plan_timeout = g("plan_timeout").value
-        self.stop_dist = g("stop_dist").value
-        self.guard_half_angle = g("guard_half_angle").value
         self.odom_frame = g("odom_frame").value
         self.base_frame = g("base_frame").value
 
@@ -162,18 +157,13 @@ class ActuationNode(Node):
         latched.durability = DurabilityPolicy.TRANSIENT_LOCAL
 
         # publishers
-        # cmd_vel / scan are the robot's own topics (plain names from bringup, not namespaced)
+        # cmd_vel is the robot hardware topic (plain name from bringup)
         self.pub_cmd = self.create_publisher(Twist, "cmd_vel", 10)
 
         # subscribers (callbacks only store the latest message)
         self.create_subscription(String, f"{self.bot}/role", self.on_role, latched)
         self.create_subscription(String, "game/state", self.on_state, latched)
         self.create_subscription(Path, f"{self.bot}/plan", self.on_plan, 10)
-        # sensor-data QoS (best effort) receives from both reliable and best-effort publishers
-        self.create_subscription(
-            LaserScan, "scan", self.on_scan, qos_profile_sensor_data
-        )
-
         # TF
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
@@ -183,30 +173,43 @@ class ActuationNode(Node):
         self.state = "IDLE"
         self.plan = None
         self.plan_rx_time = None
-        self.scan = None
-
         self.create_timer(1.0 / float(self.control_hz), self.tick)
         self.get_logger().info(f"actuation_node up for {self.bot}.")
 
     # callbacks
     def on_role(self, msg):
+        if msg.data != self.role:
+            self.get_logger().warn(
+                f"ROLE CHANGE: {self.role} -> {msg.data}"
+            )
+            self.plan = None
+            self.plan_rx_time = None
         self.role = msg.data
 
     def on_state(self, msg):
+        if msg.data != self.state:
+            self.get_logger().warn(
+                f"STATE CHANGE: {self.state} -> {msg.data}"
+            )
+            self.plan = None
+            self.plan_rx_time = None
         self.state = msg.data
 
     def on_plan(self, msg):
         self.plan = msg
         self.plan_rx_time = self.get_clock().now()
 
-    def on_scan(self, msg):
-        self.scan = msg
+        self.get_logger().info(
+            f"PATH RX: {len(msg.poses)} poses | "
+            f"State: {self.state} | Role: {self.role}",
+            throttle_duration_sec=0.5
+        )
 
     # checks
     def should_move(self):
         """True only if PLAYING, or HOLD and we are the evader."""
         if self.state == "PLAYING":
-            return True
+            return self.role in ("pursuer", "evader")
         return self.state == "HOLD" and self.role == "evader"
 
     def plan_is_fresh(self):
@@ -214,45 +217,12 @@ class ActuationNode(Node):
         if self.plan is None or not self.plan.poses or self.plan_rx_time is None:
             return False
         age = (self.get_clock().now() - self.plan_rx_time).nanoseconds * 1e-9
-        if age > self.plan_timeout:
+        if not 0.0 <= age <= self.plan_timeout:
             self.get_logger().warn(
                 f"plan is stale ({age:.2f} s old); stopping.", throttle_duration_sec=2.0
             )
             return False
         return True
-
-    def obstacle_ahead(self):
-        """
-        True if any valid lidar range within +/- guard_half_angle of the front is < stop_dist.
-
-        Fails safe: with no scan yet, report an obstacle so we never drive forward blind.
-        """
-        scan = self.scan
-        if scan is None:
-            self.get_logger().warn(
-                "no scan on 'scan' yet; blocking forward motion "
-                "(check the topic name and its QoS).",
-                throttle_duration_sec=2.0,
-            )
-            return True
-
-        if self.stop_dist <= scan.range_min:
-            # readings this close are discarded as invalid, so the guard could never fire
-            self.get_logger().warn(
-                f"stop_dist ({self.stop_dist} m) <= lidar range_min ({scan.range_min} m); "
-                f"raise stop_dist or the collision guard does nothing.",
-                throttle_duration_sec=10.0,
-            )
-
-        for i, r in enumerate(scan.ranges):
-            # skip inf / nan / out-of-range (the LDS reports 0.0 for "no return")
-            if not math.isfinite(r) or r < scan.range_min or r > scan.range_max:
-                continue
-            angle = scan.angle_min + i * scan.angle_increment
-            angle = math.atan2(math.sin(angle), math.cos(angle))  # wrap to [-pi, pi], 0 = front
-            if abs(angle) <= self.guard_half_angle and r < self.stop_dist:
-                return True
-        return False
 
     def get_pose(self):
         """
@@ -286,13 +256,35 @@ class ActuationNode(Node):
     # control loop
     def tick(self):
         # 1. game gate + fresh plan
-        if not self.should_move() or not self.plan_is_fresh():
+        if not self.should_move():
+            self.get_logger().warn(
+                f"STOP: state={self.state}, role={self.role}",
+                throttle_duration_sec=0.5
+            )
+            self.stop()
+            return
+
+        if not self.plan_is_fresh():
+            if self.plan is None:
+                reason = "No path received"
+            elif not self.plan.poses:
+                reason = "Empty path received"
+            else:
+                age = (
+                    self.get_clock().now() - self.plan_rx_time
+                ).nanoseconds * 1e-9
+                reason = f"Stale path: {age:.3f}s"
+
+            self.get_logger().warn(
+                f"STOP: {reason}",
+                throttle_duration_sec=0.5
+            )
             self.stop()
             return
 
         # the plan must be in the frame we look the pose up in
         plan_frame = self.plan.header.frame_id
-        if plan_frame and plan_frame != self.odom_frame:
+        if plan_frame != self.odom_frame:
             self.get_logger().warn(
                 f"plan is in '{plan_frame}', expected '{self.odom_frame}'; stopping.",
                 throttle_duration_sec=2.0,
@@ -324,14 +316,22 @@ class ActuationNode(Node):
             x, y, theta, xd, yd, xd_dot, yd_dot, self.k1, self.k2, self.offset
         )
 
+        if not all(map(math.isfinite, (v, omega))):
+            self.stop()
+            return
+
         # 5. speed limits
         v, omega = clamp_twist(v, omega, self.v_max, self.w_max)
 
-        # 6. collision guard (only blocks forward motion; turning is still allowed)
-        if v > 0.0 and self.obstacle_ahead():
-            v = 0.0
 
-        # 7. send it
+        self.get_logger().info(
+            f"CONTROL: v={v:.3f}, omega={omega:.3f} | "
+            f"Robot=({x:.3f}, {y:.3f}, {theta:.3f}) | "
+            f"Goal=({xd:.3f}, {yd:.3f})",
+            throttle_duration_sec=0.5
+        )
+
+        # 6. send it
         self.publish_cmd(v, omega)
 
 
@@ -343,9 +343,11 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
-        node.stop()  # never leave the robot driving on the last command
+        if rclpy.ok():
+            node.stop()  # best effort; hardware watchdog is still required
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

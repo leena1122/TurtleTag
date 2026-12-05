@@ -3,6 +3,7 @@
 
 Both waypoints have the same stamp, selecting the actuation node's
 untimed goal-tracking mode. No velocity commands are generated here.
+Missing, invalid or stale inputs result in an empty path. No collision or wall checks.
 """
 
 import math
@@ -16,13 +17,13 @@ from std_msgs.msg import String
 
 
 # Match sense_opponent.py for the robot being controlled.
-ROBOT_START_X = 0.5
-ROBOT_START_Y = 0.5
+ROBOT_START_X = 0.15
+ROBOT_START_Y = 0.15
 ROBOT_START_YAW = 0.0
 
 PATH_LENGTH = 0.5       # meters
 PLANNING_RATE = 10.0   # Hz
-SENSOR_TIMEOUT = 1.0   # seconds since message reception
+SENSOR_TIMEOUT = 0.5   # seconds since message reception
 
 
 def arena_to_odom(x, y, start_x, start_y, start_yaw):
@@ -158,6 +159,13 @@ class PathPlanningNode(Node):
         opponent_age = (now - self.last_opponent_time).nanoseconds * 1e-9
         if not (0.0 <= pose_age <= SENSOR_TIMEOUT
                 and 0.0 <= opponent_age <= SENSOR_TIMEOUT):
+
+            self.get_logger().warn(
+                f"STALE DATA: pose_age={pose_age:.3f}s, "
+                f"opponent_age={opponent_age:.3f}s",
+                throttle_duration_sec=0.5
+            )
+
             self.path_pub.publish(path)
             return
 
