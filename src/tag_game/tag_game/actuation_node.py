@@ -20,8 +20,11 @@ TF:
 Publishes:
   cmd_vel        (geometry_msgs/Twist)  linear.x = v, angular.z = omega
 
-Tracks planner-approved paths only; obstacle decisions belong to the planner.
-Moves only with a valid role in PLAYING, or as evader in HOLD.
+Split of work: the planner decides WHERE (game gate, goal, standoff); this node
+decides HOW (tracking, forward-only driving, speed limits). As a last line of
+defence it also stops on a stale/empty plan, missing pose or wrong frame.
+Moves only with a valid role in PLAYING, or as evader in HOLD (common.can_move).
+Drives forward only; turns in place when the goal is behind.
 Every other case publishes a zero Twist.
 
 Interface design and this description were drafted with help from Claude
@@ -41,16 +44,23 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Path
 import tf2_ros
 
+from tag_game.common import can_move, yaw_from_quaternion
+
 
 # ---------------------------------------------------------------------------
 # math helpers (no ROS) so can be unit-tested on laptop.
 # ---------------------------------------------------------------------------
 
-def yaw_from_quaternion(x, y, z, w):
-    """Return yaw (rad) from a quaternion."""
-    siny_cosp = 2.0 * (w * z + x * y)
-    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
-    return math.atan2(siny_cosp, cosy_cosp)
+def heading_error(x, y, theta, xd, yd):
+    """
+    Bearing from the robot's heading to the goal, and distance to the goal.
+
+    Returns (bearing, dist); bearing is wrapped to [-pi, pi], 0 = straight ahead.
+    """
+    dx, dy = xd - x, yd - y
+    bearing = math.atan2(dy, dx) - theta
+    bearing = math.atan2(math.sin(bearing), math.cos(bearing))
+    return bearing, math.hypot(dx, dy)
 
 
 def point_offset_control(x, y, theta, xd, yd, xd_dot, yd_dot, k1, k2, offset):
@@ -137,6 +147,8 @@ class ActuationNode(Node):
         self.declare_parameter("v_max", 0.2)           # m/s (burger cap ~0.22)
         self.declare_parameter("w_max", 2.0)           # rad/s (burger cap ~2.84)
         self.declare_parameter("plan_timeout", 0.5)    # s before a plan counts as stale
+        self.declare_parameter("turn_in_place_angle", 1.0)  # rad (~57 deg); goal further off
+        self.declare_parameter("k_turn", 2.0)               # -> rotate in place, omega = k*err
         self.declare_parameter("odom_frame", "odom")
         self.declare_parameter("base_frame", "base_footprint")
 
@@ -149,6 +161,8 @@ class ActuationNode(Node):
         self.v_max = g("v_max").value
         self.w_max = g("w_max").value
         self.plan_timeout = g("plan_timeout").value
+        self.turn_in_place_angle = g("turn_in_place_angle").value
+        self.k_turn = g("k_turn").value
         self.odom_frame = g("odom_frame").value
         self.base_frame = g("base_frame").value
 
@@ -207,10 +221,8 @@ class ActuationNode(Node):
 
     # checks
     def should_move(self):
-        """True only if PLAYING, or HOLD and we are the evader."""
-        if self.state == "PLAYING":
-            return self.role in ("pursuer", "evader")
-        return self.state == "HOLD" and self.role == "evader"
+        """True only if PLAYING (pursuer/evader), or HOLD and we are the evader."""
+        return can_move(self.state, self.role)
 
     def plan_is_fresh(self):
         """True if a plan exists and arrived within plan_timeout seconds."""
@@ -311,10 +323,17 @@ class ActuationNode(Node):
             # no usable timestamps: treat the last pose as a goal point, no feedforward
             xd, yd, xd_dot, yd_dot = xs[-1], ys[-1], 0.0, 0.0
 
-        # 4. tracking law
-        v, omega = point_offset_control(
-            x, y, theta, xd, yd, xd_dot, yd_dot, self.k1, self.k2, self.offset
-        )
+        # 4. forward-only driving: goal far off to the side or behind -> turn in place,
+        #    otherwise the tracking law (never reversing; there is no rear sensing)
+        bearing, dist = heading_error(x, y, theta, xd, yd)
+        if dist > 0.05 and abs(bearing) > self.turn_in_place_angle:
+            v = 0.0
+            omega = max(-self.w_max, min(self.w_max, self.k_turn * bearing))
+        else:
+            v, omega = point_offset_control(
+                x, y, theta, xd, yd, xd_dot, yd_dot, self.k1, self.k2, self.offset
+            )
+            v = max(v, 0.0)
 
         if not all(map(math.isfinite, (v, omega))):
             self.stop()
@@ -322,7 +341,6 @@ class ActuationNode(Node):
 
         # 5. speed limits
         v, omega = clamp_twist(v, omega, self.v_max, self.w_max)
-
 
         self.get_logger().info(
             f"CONTROL: v={v:.3f}, omega={omega:.3f} | "

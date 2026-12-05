@@ -4,26 +4,35 @@
 Both waypoints have the same stamp, selecting the actuation node's
 untimed goal-tracking mode. No velocity commands are generated here.
 Missing, invalid or stale inputs result in an empty path. No collision or wall checks.
+
+Split of work: this node decides WHERE (game gate, goal, standoff) and publishes
+an empty path whenever the robot shouldn't move; actuation_node decides HOW.
+Robot pose comes from TF (odom -> base_footprint), the same source actuation uses.
 """
 
 import math
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import QoSProfile, DurabilityPolicy
+from rclpy.time import Time
 from geometry_msgs.msg import PointStamped, PoseStamped
-from nav_msgs.msg import Odometry, Path
+from nav_msgs.msg import Path
 from std_msgs.msg import String
+import tf2_ros
+
+from tag_game.common import can_move, yaw_from_quaternion
 
 
 # Match sense_opponent.py for the robot being controlled.
-ROBOT_START_X = 0.15
-ROBOT_START_Y = 0.15
+ROBOT_START_X = 1.0     # TEST: robot centred in a 2x2 m arena (was 0.15)
+ROBOT_START_Y = 1.0     # TEST: (was 0.15)
 ROBOT_START_YAW = 0.0
 
 PATH_LENGTH = 0.5       # meters
+STANDOFF = 0.3          # meters; pursuer aims this far short of the opponent
 PLANNING_RATE = 10.0   # Hz
-SENSOR_TIMEOUT = 0.5   # seconds since message reception
+SENSOR_TIMEOUT = 1.0   # seconds since opponent message reception (lidar ~5 Hz)
 
 
 def arena_to_odom(x, y, start_x, start_y, start_yaw):
@@ -44,7 +53,8 @@ def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role):
         return None
 
     if role == 'pursuer':
-        length = min(PATH_LENGTH, distance)
+        # within STANDOFF the goal is the robot's own position -> hold still
+        length = min(PATH_LENGTH, max(0.0, distance - STANDOFF))
     elif role == 'evader':
         dx, dy = -dx, -dy
         length = PATH_LENGTH
@@ -62,18 +72,18 @@ class PathPlanningNode(Node):
 
         self.declare_parameter('bot_name', 'tyler')
         self.declare_parameter('odom_frame', 'odom')
+        self.declare_parameter('base_frame', 'base_footprint')
         self.declare_parameter('robot_start_x', ROBOT_START_X)
         self.declare_parameter('robot_start_y', ROBOT_START_Y)
         self.declare_parameter('robot_start_yaw', ROBOT_START_YAW)
         self.bot = self.get_parameter('bot_name').value
         self.odom_frame = self.get_parameter('odom_frame').value
+        self.base_frame = self.get_parameter('base_frame').value
         self.start_x = self.get_parameter('robot_start_x').value
         self.start_y = self.get_parameter('robot_start_y').value
         self.start_yaw = self.get_parameter('robot_start_yaw').value
 
-        self.robot_pose = None
         self.opponent_position = None
-        self.last_pose_time = None
         self.last_opponent_time = None
         self.game_state = 'IDLE'
         self.role = 'idle'
@@ -81,9 +91,10 @@ class PathPlanningNode(Node):
         game_qos = QoSProfile(depth=1)
         game_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
 
-        self.create_subscription(
-            Odometry, 'odom', self.pose_callback,
-            qos_profile_sensor_data)
+        # robot pose from TF, same as actuation_node
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+
         self.create_subscription(
             PointStamped, 'opponent_position',
             self.opponent_callback, 10)
@@ -96,18 +107,19 @@ class PathPlanningNode(Node):
         self.create_timer(1.0 / PLANNING_RATE, self.planning_callback)
         self.get_logger().info(f'Path planning node started for {self.bot}')
 
-    def pose_callback(self, msg):
-        if msg.header.frame_id != self.odom_frame:
-            self.robot_pose = None
-            return
-
-        p = msg.pose.pose.position
-        q = msg.pose.pose.orientation
-        yaw = math.atan2(
-            2.0 * (q.w * q.z + q.x * q.y),
-            1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-        self.robot_pose = (p.x, p.y, yaw)
-        self.last_pose_time = self.get_clock().now()
+    def get_pose(self):
+        """Look up odom -> base_footprint. Returns (x, y, yaw) or None."""
+        try:
+            tf = self.tf_buffer.lookup_transform(
+                self.odom_frame, self.base_frame, Time())
+        except tf2_ros.TransformException as e:
+            self.get_logger().warn(
+                f'no transform {self.odom_frame} -> {self.base_frame}: {e}',
+                throttle_duration_sec=2.0)
+            return None
+        t = tf.transform.translation
+        q = tf.transform.rotation
+        return t.x, t.y, yaw_from_quaternion(q.x, q.y, q.z, q.w)
 
     def opponent_callback(self, msg):
         if msg.header.frame_id != 'arena':
@@ -141,35 +153,27 @@ class PathPlanningNode(Node):
         path.header.stamp = now.to_msg()
         path.header.frame_id = self.odom_frame
 
-        can_move = (
-            self.game_state == 'PLAYING'
-            and self.role in ('pursuer', 'evader')
-        ) or (
-            self.game_state == 'HOLD' and self.role == 'evader'
-        )
-        if not can_move:
+        if not can_move(self.game_state, self.role):
             self.path_pub.publish(path)
             return
 
-        if self.robot_pose is None or self.opponent_position is None:
+        robot_pose = self.get_pose()
+        if robot_pose is None or self.opponent_position is None:
             self.path_pub.publish(path)
             return
 
-        pose_age = (now - self.last_pose_time).nanoseconds * 1e-9
         opponent_age = (now - self.last_opponent_time).nanoseconds * 1e-9
-        if not (0.0 <= pose_age <= SENSOR_TIMEOUT
-                and 0.0 <= opponent_age <= SENSOR_TIMEOUT):
+        if not 0.0 <= opponent_age <= SENSOR_TIMEOUT:
 
             self.get_logger().warn(
-                f"STALE DATA: pose_age={pose_age:.3f}s, "
-                f"opponent_age={opponent_age:.3f}s",
+                f"STALE DATA: opponent_age={opponent_age:.3f}s",
                 throttle_duration_sec=0.5
             )
 
             self.path_pub.publish(path)
             return
 
-        robot_x, robot_y, robot_yaw = self.robot_pose
+        robot_x, robot_y, robot_yaw = robot_pose
         opponent_x, opponent_y = self.opponent_position
         if not all(math.isfinite(value) for value in (
                 robot_x, robot_y, robot_yaw, opponent_x, opponent_y)):
