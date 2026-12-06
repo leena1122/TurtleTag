@@ -30,7 +30,7 @@ ROBOT_START_Y = 1.0     # TEST: (was 0.15)
 ROBOT_START_YAW = 0.0
 
 PATH_LENGTH = 0.5       # meters
-STANDOFF = 0.3          # meters; pursuer aims this far short of the opponent
+STANDOFF = 0.1          # meters; pursuer aims this far short of the opponent
 PLANNING_RATE = 10.0   # Hz
 SENSOR_TIMEOUT = 1.0   # seconds since opponent message reception (lidar ~5 Hz)
 
