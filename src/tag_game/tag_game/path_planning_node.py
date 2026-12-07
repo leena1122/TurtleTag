@@ -22,7 +22,12 @@ Hold/pivot  If the goal is (almost) reached, behind the robot, or more than
           is published instead (actuation's untimed mode: turn in place, then
           drive at the goal).
 
-Missing, invalid or stale inputs result in an empty path. No collision or wall checks.
+Clip      Whatever the goal, every path is cut where it would come within
+          PATH_WALL_MARGIN of an arena wall (clip_path_to_arena). The path then ENDS at
+          the last point inside; for the timed Bezier path the speed profile (v = 0 at
+          the end) brings the robot to rest there. Set arena_clip:=false to disable.
+
+Missing, invalid or stale inputs result in an empty path. No collision checks.
 
 Split of work: this node decides WHERE (game gate, goal, standoff) and WHEN
 (speed profile); actuation_node decides HOW. Robot pose comes from TF
@@ -46,14 +51,22 @@ from tag_game.common import can_move, yaw_from_quaternion
 
 
 # Match sense_opponent.py for the robot being controlled.
-ROBOT_START_X = 1.0     # TEST: robot centred in a 2x2 m arena (was 0.15)
-ROBOT_START_Y = 1.0     # TEST: (was 0.15)
+ROBOT_START_X = 0.0     # TEST: robot centred in a 2x2 m arena (was 0.15)
+ROBOT_START_Y = 0.0     # TEST: (was 0.15)
 ROBOT_START_YAW = 0.0
+
+# Game arena, in the arena frame (origin at a corner, x along the width, y along the
+# height). Keep identical to actuation_node's arena_width/arena_height and
+# sense_opponent.py (override: arena_width, arena_height).
+ARENA_WIDTH = 1.5       # m
+ARENA_HEIGHT = 2.0      # m
+PATH_WALL_MARGIN = 0.12 # m; paths are cut where they come closer than this to a wall
+                        # (robot radius ~9 cm + a little).
 
 PATH_LENGTH = 0.5       # meters
 STANDOFF = 0.1          # meters; pursuer aims this far short of the opponent
 PLANNING_RATE = 10.0    # Hz
-SENSOR_TIMEOUT = 1.0    # seconds since opponent message reception (lidar ~5 Hz)
+SENSOR_TIMEOUT = 10.0    # seconds since opponent message reception (lidar ~5 Hz)
 
 ## Lab 8 constraints
 V_CRUISE = 0.22          # m/s. Keep equal to actuation_node's v_max (override: cruise_speed)
@@ -84,6 +97,43 @@ def arena_to_odom(x, y, start_x, start_y, start_yaw):
     c = math.cos(start_yaw)
     s = math.sin(start_yaw)
     return c * dx + s * dy, -s * dx + c * dy
+
+
+def odom_to_arena(x, y, start_x, start_y, start_yaw):
+    """Transform a point from odom coordinates into arena coordinates."""
+    c = math.cos(start_yaw)
+    s = math.sin(start_yaw)
+    return start_x + c * x - s * y, start_y + s * x + c * y
+
+
+def clip_path_to_arena(waypoints, offset, width, height, start_x, start_y, start_yaw,
+                       margin=PATH_WALL_MARGIN):
+    """Cut a path where it leaves the arena, so it ends at the last point inside.
+
+    waypoints: [(x, y, theta)] in the odom frame. Each waypoint is tested at the point
+    actuation tracks, `offset` ahead of it (use offset=0 for plain points). Everything
+    from the first waypoint that comes closer than the limit to a wall is dropped.
+    Dropping (rather than copying the last inside point over them) avoids zero-length
+    segments, which the speed profile cannot use; time_parameterise then ends the path
+    at rest on the last point.
+
+    The limit is `margin`, except a path that STARTS closer to a wall than that may
+    not get any closer than it starts, so a robot near a wall can still slide along it
+    or leave (otherwise it would be stuck inside the margin zone forever).
+
+    Returns (waypoints, was_clipped). Always keeps at least the first waypoint.
+    """
+    def wall_distance(w):
+        x, y, theta = w
+        ax, ay = odom_to_arena(x + offset * math.cos(theta), y + offset * math.sin(theta),
+                               start_x, start_y, start_yaw)
+        return min(ax, width - ax, ay, height - ay)
+
+    limit = min(margin, wall_distance(waypoints[0])) - 1e-3
+    for i, w in enumerate(waypoints):
+        if wall_distance(w) < limit:
+            return waypoints[:i], True
+    return waypoints, False
 
 
 def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role):
@@ -131,6 +181,7 @@ def bezier_waypoints(start, yaw, goal, offset=CONTROLLED_POINT_OFFSET):
     n = max(int(math.ceil(chord / WAYPOINT_SPACING)), 2)
     vertices = [bezier_curve(start, p1, p2, end, t) for t in np.linspace(0.0, 1.0, n + 1)]
     return waypoints_from_vertices(vertices)
+
 
 
 def waypoints_from_vertices(vertices, spacing=WAYPOINT_SPACING):
@@ -318,6 +369,10 @@ class PathPlanningNode(Node):
         self.declare_parameter('robot_start_yaw', ROBOT_START_YAW)
         self.declare_parameter('cruise_speed', V_CRUISE)
         self.declare_parameter('controlled_point_offset', CONTROLLED_POINT_OFFSET)
+        self.declare_parameter('arena_clip', True)
+        self.declare_parameter('arena_width', ARENA_WIDTH)
+        self.declare_parameter('arena_height', ARENA_HEIGHT)
+        self.declare_parameter('path_wall_margin', PATH_WALL_MARGIN)
         self.bot = self.get_parameter('bot_name').value
         self.odom_frame = self.get_parameter('odom_frame').value
         self.base_frame = self.get_parameter('base_frame').value
@@ -326,6 +381,10 @@ class PathPlanningNode(Node):
         self.start_yaw = self.get_parameter('robot_start_yaw').value
         self.cruise_speed = self.get_parameter('cruise_speed').value
         self.offset = self.get_parameter('controlled_point_offset').value
+        self.arena_clip = self.get_parameter('arena_clip').value
+        self.arena_width = self.get_parameter('arena_width').value
+        self.arena_height = self.get_parameter('arena_height').value
+        self.path_wall_margin = self.get_parameter('path_wall_margin').value
 
         self.opponent_position = None
         self.last_opponent_time = None
@@ -419,6 +478,35 @@ class PathPlanningNode(Node):
         self.reset_reference()
         self.path_pub.publish(path)
 
+    def clip_to_arena(self, waypoints, offset):
+        """clip_path_to_arena with this node's arena (no-op if arena_clip is off)."""
+        if not self.arena_clip:
+            return waypoints, False
+        return clip_path_to_arena(
+            waypoints, offset, self.arena_width, self.arena_height,
+            self.start_x, self.start_y, self.start_yaw, self.path_wall_margin)
+
+    def publish_pivot(self, path, now, robot_pose, goal):
+        """Two waypoints with IDENTICAL stamps: actuation's untimed mode (turn in place
+        if the goal is far off its heading, then drive at the goal).
+
+        The straight line to the goal is cut where it leaves the arena, so the robot
+        drives at most up to the boundary (goal = its own position -> stay put)."""
+        robot_x, robot_y, robot_yaw = robot_pose
+        goal_x, goal_y, goal_yaw = goal
+        line = waypoints_from_vertices([(robot_x, robot_y), (goal_x, goal_y)])
+        line, clipped = self.clip_to_arena(line, 0.0)
+        if clipped:
+            goal_x, goal_y = line[-1][0], line[-1][1]
+            self.get_logger().warn(
+                "ARENA: goal moved back to the boundary", throttle_duration_sec=1.0)
+        self.reset_reference()
+        path.poses = [
+            self.create_waypoint(robot_x, robot_y, robot_yaw, now.to_msg()),
+            self.create_waypoint(goal_x, goal_y, goal_yaw, now.to_msg()),
+        ]
+        self.path_pub.publish(path)
+
     # ------------------------------------------------------------------
     def planning_callback(self):
         now = self.get_clock().now()
@@ -473,16 +561,29 @@ class PathPlanningNode(Node):
         if along < MIN_TRAJ_LENGTH or abs(bearing) > PIVOT_ANGLE:
             # Hold still (goal reached or behind us), or pivot first: identical
             # stamps select actuation's untimed goal tracking.
-            self.reset_reference()
-            path.poses = [
-                self.create_waypoint(robot_x, robot_y, robot_yaw, now.to_msg()),
-                self.create_waypoint(goal_x, goal_y, goal_yaw, now.to_msg()),
-            ]
-            self.path_pub.publish(path)
+            self.publish_pivot(path, now, robot_pose, goal)
             return
 
         waypoints = bezier_waypoints(
             np.array([robot_x, robot_y]), robot_yaw, goal, self.offset)
+
+        # Stop at the arena boundary: cut the path where it would leave the arena.
+        # time_parameterise() ends every path at rest, so the robot brakes to a stop
+        # on the last point that is still inside.
+        n_before = len(waypoints)
+        waypoints, clipped = self.clip_to_arena(waypoints, self.offset)
+        if clipped:
+            self.get_logger().warn(
+                f"ARENA: path cut at the boundary ({len(waypoints)} of {n_before} points kept)",
+                throttle_duration_sec=1.0)
+        if len(waypoints) < 2:
+            # The curve leaves the arena right away (the robot is at a wall, facing it).
+            # Holding still would freeze it facing the wall even when the goal is inside,
+            # so use the pivot path: turn toward the goal, cut at the boundary if the
+            # goal itself is outside.
+            self.publish_pivot(path, now, robot_pose, goal)
+            return
+
         timed = time_parameterise(
             waypoints,
             v0=self.reference_speed(now),

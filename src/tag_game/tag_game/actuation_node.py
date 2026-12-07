@@ -14,7 +14,7 @@ Subscribes:
   game/state  (std_msgs/String)        IDLE | HOLD | PLAYING | TAG | GAME_OVER | ERROR  (latched)
   <bot>/plan  (nav_msgs/Path)          timestamped waypoints in the odom frame, from the planner
 
-TF:
+TF:actuation_node 's out-of-bounds check has unintended behavior, can you modify it  
   odom -> base_footprint               robot pose (x, y, yaw)
 
 Publishes:
@@ -198,12 +198,12 @@ class ActuationNode(Node):
         self.declare_parameter("base_frame", "base_footprint")
         # arena guard: stop if the plan leaves the arena. Keep these identical to
         # sense_opponent.py and the planner (the start pose places odom in the arena).
-        self.declare_parameter("arena_guard", True)
-        self.declare_parameter("arena_width", 2.0)      # m
+        self.declare_parameter("arena_guard", False) # THIS SHIT SUCKS KEEP IT FALSE
+        self.declare_parameter("arena_width", 1.5)      # m
         self.declare_parameter("arena_height", 2.0)     # m
-        self.declare_parameter("arena_margin", 0.10)    # m; plan must stay this far from every wall
-        self.declare_parameter("robot_start_x", 1.0)
-        self.declare_parameter("robot_start_y", 1.0)
+        self.declare_parameter("arena_margin", 0.0)    # m; plan must stay this far from every wall
+        self.declare_parameter("robot_start_x", 0.0)
+        self.declare_parameter("robot_start_y", 0.0)
         self.declare_parameter("robot_start_yaw", 0.0)
 
         g = self.get_parameter

@@ -43,20 +43,20 @@ from std_msgs.msg import Float32
 # --------------------------------------------------------------------------- #
 
 # Arena size (meters). Arena spans x in [0, ARENA_WIDTH], y in [0, ARENA_HEIGHT].
-ARENA_WIDTH = 2.0     # TEST: 2x2 m arena centred on the robot (was 4.0, then 1.0)
+ARENA_WIDTH = 1.5     # TEST: 2x2 m arena centred on the robot (was 4.0, then 1.0)
 ARENA_LENGTH = 2.0    # TEST: (was 4.0, then 1.0)
 
 # Where this TurtleBot is placed relative to the arena boundaries (arena frame),
 # i.e. its pose at the moment its odometry reads (0, 0, 0).
-ROBOT_START_X = 1.0      # meters from the x = 0 boundary  (TEST: was 0.5, then 0.15)
-ROBOT_START_Y = 1.0      # meters from the y = 0 boundary  (TEST: was 0.5, then 0.15)
+ROBOT_START_X = 0.0      # meters from the x = 0 boundary  (TEST: was 0.5, then 0.15)
+ROBOT_START_Y = 0.0      # meters from the y = 0 boundary  (TEST: was 0.5, then 0.15)
 # ^ must match ROBOT_START_X/Y in path_planning_node.py (or its robot_start_x/y params)
 ROBOT_START_YAW = 0.0    # radians, heading relative to the arena +x axis
 
 # Each arena boundary is pulled inward by this much before filtering. Without
 # it, the lidar returns from the arena walls themselves sit right on the
 # boundary and would be kept (or flicker in and out) because of noise/drift.
-WALL_MARGIN = 0.10
+WALL_MARGIN = 0.00
 
 # Topics
 SCAN_TOPIC = 'scan'
