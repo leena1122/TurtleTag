@@ -19,6 +19,10 @@ Publishes:
   game/tag_event (std_msgs/String)  fires the instant a tag lands
   game/score     (std_msgs/String)  e.g. "tyler:3 tb2:1"
 
+Calls (fire-and-forget, optional):
+  <bot>/sound    (turtlebot3_msgs/srv/Sound)  buzzer, only for the bots in `sound_bots`:
+                                              beeps when that bot tags, and when it is tagged
+
 """
 
 from enum import Enum
@@ -27,6 +31,13 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from std_msgs.msg import String, Float32
+
+# TurtleBot3 buzzer service. Optional: if turtlebot3_msgs is not installed the game still
+# runs, just silently.
+try:
+    from turtlebot3_msgs.srv import Sound
+except ImportError:
+    Sound = None
 
 
 class State(Enum):
@@ -51,6 +62,15 @@ class GameNode(Node):
         self.declare_parameter("tick_hz", 20.0)            # state-machine rate
         self.declare_parameter("range_timeout_sec", 1.0)   # watcher on sensing
         self.declare_parameter("tags_to_win", 0)           # 0 = endless
+        # buzzer on tag. Check the values your robots support with:
+        #   ros2 interface show turtlebot3_msgs/srv/Sound
+        self.declare_parameter("sound_enabled", True)
+        self.declare_parameter("sound_bots", ["tyler"])    # only these bots beep; the other stays silent
+        # The TurtleBot3 driver's own service name. Use "{bot}/sound" if each robot's
+        # bringup runs in a namespace named after its bot ({bot} -> bot name).
+        self.declare_parameter("sound_service", "sound")
+        self.declare_parameter("sound_tagger", 1)          # value sent to the tagger's buzzer
+        self.declare_parameter("sound_tagged", 0)          # value sent to the tagged bot's buzzer
 
         g = self.get_parameter
         self.bot_a = g("bot_a").value
@@ -61,6 +81,11 @@ class GameNode(Node):
         self.tick_hz = g("tick_hz").value
         self.range_timeout_sec = g("range_timeout_sec").value
         self.tags_to_win = g("tags_to_win").value
+        self.sound_enabled = g("sound_enabled").value
+        self.sound_bots = list(g("sound_bots").value)
+        self.sound_service = g("sound_service").value
+        self.sound_tagger = g("sound_tagger").value
+        self.sound_tagged = g("sound_tagged").value
 
         if self.first_pursuer not in (self.bot_a, self.bot_b):
             self.get_logger().warn(
@@ -83,6 +108,33 @@ class GameNode(Node):
         # subscribers
         self.create_subscription(Float32, "range_to_opponent", self.on_range, 10)
         self.create_subscription(String, "game/command", self.on_command, 10)
+
+        # buzzer clients. Calls are fire-and-forget: the game never waits on hardware.
+        self.sound_clients = {}
+        if self.sound_enabled and Sound is None:
+            self.get_logger().warn(
+                "turtlebot3_msgs is not installed; tag sounds are disabled."
+            )
+        elif self.sound_enabled:
+            for bot in self.sound_bots:
+                if bot not in (self.bot_a, self.bot_b):
+                    self.get_logger().warn(
+                        f"sound_bots has '{bot}', which is not {self.bot_a}/{self.bot_b}; ignoring."
+                    )
+                    continue
+                self.sound_clients[bot] = self.create_client(
+                    Sound, self.sound_service.format(bot=bot)
+                )
+            names = {
+                bot: self.sound_service.format(bot=bot) for bot in self.sound_clients
+            }
+            self.get_logger().info(f"buzzer services: {names}")
+            if len(set(names.values())) < len(names):
+                self.get_logger().warn(
+                    "more than one bot uses the same sound service, so they would share "
+                    "one buzzer; set sound_service to '{bot}/sound' (namespaced robots) "
+                    "or list only one bot in sound_bots."
+                )
 
         # runtime state
         self.state = State.IDLE
@@ -137,6 +189,29 @@ class GameNode(Node):
             roles = {self.bot_a: "idle", self.bot_b: "idle"}
         self.pub_role_a.publish(String(data=roles[self.bot_a]))
         self.pub_role_b.publish(String(data=roles[self.bot_b]))
+
+    def play_sound(self, bot, value):
+        """
+        Ask `bot`'s buzzer to play sound `value`.
+
+        Never blocks (call_async, not call: a blocking call inside a timer callback
+        would deadlock a single-threaded executor) and never raises into the game.
+        """
+        client = self.sound_clients.get(bot)
+        if client is None:
+            return
+        try:
+            if not client.service_is_ready():
+                self.get_logger().warn(
+                    f"sound service for {bot} is not available; skipping",
+                    throttle_duration_sec=5.0,
+                )
+                return
+            request = Sound.Request()
+            request.value = int(value)
+            client.call_async(request)
+        except Exception as e:  # a buzzer problem must never break the game
+            self.get_logger().warn(f"could not play sound on {bot}: {e}")
 
     def publish_score(self):
         self.pub_score.publish(String(
@@ -195,6 +270,8 @@ class GameNode(Node):
             f"[{self.bot_a}:{self.score[self.bot_a]} {self.bot_b}:{self.score[self.bot_b]}]"
         )
         self.pub_tag.publish(String(data=f"{tagger} tagged {tagged}"))
+        self.play_sound(tagger, self.sound_tagger)
+        self.play_sound(tagged, self.sound_tagged)
         self.publish_score()
         self.set_state(State.TAG, f"{tagger} tagged {tagged}")
 
@@ -215,8 +292,7 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.shutdown()
 
 
 if __name__ == "__main__":
