@@ -25,10 +25,8 @@ decides HOW (tracking, forward-only driving, speed limits). As a last line of
 defence it also stops on a stale/empty plan, missing pose or wrong frame.
 Moves only with a valid role in PLAYING, or as evader in HOLD (common.can_move).
 Drives forward only; turns in place when the goal is behind.
+Speed limits: |v| <= v_max, |omega| <= w_max, and the faster wheel <= wheel_max.
 Every other case publishes a zero Twist.
-
-Interface design and this description were drafted with help from Claude
-(Anthropic, Claude Opus 5.5).
 
 """
 
@@ -85,9 +83,14 @@ def point_offset_control(x, y, theta, xd, yd, xd_dot, yd_dot, k1, k2, offset):
     return v, omega
 
 
-def clamp_twist(v, omega, v_max, w_max):
+def clamp_twist(v, omega, v_max, w_max, half_sep=None, wheel_max=None):
     """
-    Scale v and omega down by the SAME factor so |v| <= v_max and |omega| <= w_max.
+    Scale v and omega down by the SAME factor (so the arc's curvature is kept) until
+    |v| <= v_max, |omega| <= w_max and, if half_sep and wheel_max are given, the
+    faster wheel |v| + |omega| * half_sep <= wheel_max.
+
+    The wheel limit is what couples v and omega: both v_max and w_max can be
+    respected while one wheel is still asked for far more than it can do.
 
     Returns (v, omega).
     """
@@ -96,6 +99,10 @@ def clamp_twist(v, omega, v_max, w_max):
         scale = min(scale, v_max / abs(v))
     if abs(omega) > w_max:
         scale = min(scale, w_max / abs(omega))
+    if half_sep is not None and wheel_max is not None:
+        fastest = (abs(v) + abs(omega) * half_sep) * scale
+        if fastest > wheel_max:
+            scale *= wheel_max / fastest
     return v * scale, omega * scale
 
 
@@ -144,8 +151,10 @@ class ActuationNode(Node):
         self.declare_parameter("k1", 1.0)
         self.declare_parameter("k2", 1.0)
         self.declare_parameter("l", 0.08)              # point offset, meters
-        self.declare_parameter("v_max", 0.2)           # m/s (burger cap ~0.22)
-        self.declare_parameter("w_max", 2.0)           # rad/s (burger cap ~2.84)
+        self.declare_parameter("v_max", 0.22)           
+        self.declare_parameter("w_max", 2.0)
+        self.declare_parameter("wheel_separation", 0.16)  # m between the wheels (Burger)
+        self.declare_parameter("wheel_max", 0.22)         # m/s per wheel (Burger hardware cap)
         self.declare_parameter("plan_timeout", 0.5)    # s before a plan counts as stale
         self.declare_parameter("turn_in_place_angle", 1.0)  # rad (~57 deg); goal further off
         self.declare_parameter("k_turn", 2.0)               # -> rotate in place, omega = k*err
@@ -160,6 +169,8 @@ class ActuationNode(Node):
         self.offset = g("l").value
         self.v_max = g("v_max").value
         self.w_max = g("w_max").value
+        self.half_sep = g("wheel_separation").value / 2.0
+        self.wheel_max = g("wheel_max").value
         self.plan_timeout = g("plan_timeout").value
         self.turn_in_place_angle = g("turn_in_place_angle").value
         self.k_turn = g("k_turn").value
@@ -326,6 +337,11 @@ class ActuationNode(Node):
         # 4. forward-only driving: goal far off to the side or behind -> turn in place,
         #    otherwise the tracking law (never reversing; there is no rear sensing)
         bearing, dist = heading_error(x, y, theta, xd, yd)
+
+        # Only turn in place when the goal is far enough away for its bearing to mean
+        # something. On top of the robot, the bearing is atan2(0, 0) - theta, so without
+        # this guard a robot sitting on its goal (a pursuer inside STANDOFF) would spin
+        # to face odom +x whenever its heading is beyond turn_in_place_angle.
         if dist > 0.05 and abs(bearing) > self.turn_in_place_angle:
             v = 0.0
             omega = max(-self.w_max, min(self.w_max, self.k_turn * bearing))
@@ -340,7 +356,9 @@ class ActuationNode(Node):
             return
 
         # 5. speed limits
-        v, omega = clamp_twist(v, omega, self.v_max, self.w_max)
+        v, omega = clamp_twist(
+            v, omega, self.v_max, self.w_max, self.half_sep, self.wheel_max
+        )
 
         self.get_logger().info(
             f"CONTROL: v={v:.3f}, omega={omega:.3f} | "

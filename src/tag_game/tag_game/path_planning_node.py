@@ -1,18 +1,39 @@
 #!/usr/bin/env python3
-"""TurtleTag V1.0: geometric pursuit/evasion paths in the odom frame.
+"""TurtleTag V1.1: Bezier pursuit/evasion trajectories in the odom frame.
 
-Both waypoints have the same stamp, selecting the actuation node's
-untimed goal-tracking mode. No velocity commands are generated here.
+Every cycle this node picks a goal (calculate_goal), draws a cubic Bezier from
+the robot to it, times it with a speed profile and publishes the waypoints with
+absolute timestamps. Distinct, increasing stamps select actuation_node's timed
+tracking mode (feedforward velocity from the path + proportional correction).
+
+Shape     Leaves along the robot's heading and arrives along the pursue/flee
+          direction. The curve is for the axle centre; every waypoint is then
+          shifted CONTROLLED_POINT_OFFSET ahead along its heading, because
+          actuation_node steers a point that far in front of the axle (and gets
+          its turn rate from that point's sideways motion).
+Timing    time_parameterise(): a forward pass limits acceleration, a backward
+          pass guarantees the robot can stop at the end, and speed is lowered on
+          curves (turn-rate AND per-wheel speed limits).
+Replan    The path is rebuilt from the robot's real pose every cycle, so each new
+          profile starts at the speed the previous one prescribed for "now" (v0).
+          Starting from rest every time keeps the robot crawling.
+Hold/pivot  If the goal is (almost) reached, behind the robot, or more than
+          PIVOT_ANGLE off its heading, a two-waypoint path with IDENTICAL stamps
+          is published instead (actuation's untimed mode: turn in place, then
+          drive at the goal).
+
 Missing, invalid or stale inputs result in an empty path. No collision or wall checks.
 
-Split of work: this node decides WHERE (game gate, goal, standoff) and publishes
-an empty path whenever the robot shouldn't move; actuation_node decides HOW.
-Robot pose comes from TF (odom -> base_footprint), the same source actuation uses.
+Split of work: this node decides WHERE (game gate, goal, standoff) and WHEN
+(speed profile); actuation_node decides HOW. Robot pose comes from TF
+(odom -> base_footprint), the same source actuation uses.
 """
 
 import math
 
+import numpy as np
 import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from rclpy.time import Time
@@ -31,8 +52,29 @@ ROBOT_START_YAW = 0.0
 
 PATH_LENGTH = 0.5       # meters
 STANDOFF = 0.1          # meters; pursuer aims this far short of the opponent
-PLANNING_RATE = 10.0   # Hz
-SENSOR_TIMEOUT = 1.0   # seconds since opponent message reception (lidar ~5 Hz)
+PLANNING_RATE = 10.0    # Hz
+SENSOR_TIMEOUT = 1.0    # seconds since opponent message reception (lidar ~5 Hz)
+
+## Lab 8 constraints
+V_CRUISE = 0.22          # m/s. Keep equal to actuation_node's v_max (override: cruise_speed)
+V_MIN = 0.04            # floor, or a polyline corner stops the clock dead
+A_MAX = 5.0
+MAX_ANGULAR = 2.0
+FILLET_RADIUS = 0.30    # upper bound; each corner is sized from its own angle
+MIN_FILLET = 0.03       # below this a fillet is a degenerate micro-arc
+WAYPOINT_SPACING = 0.02
+
+# --- added ---
+CONTROLLED_POINT_OFFSET = 0.08  # m. MUST equal actuation_node's `l`.
+PIVOT_ANGLE = 1.3       # rad. Keep >= actuation's turn_in_place_angle (1.0) + 0.2, so the
+                        # Bezier takes over before actuation stops pivoting (no speed glitch).
+MIN_TRAJ_LENGTH = 0.01  # m; axle goal closer than this -> hold
+HALF_SEPARATION = 0.08  # m, half the distance between the wheels (Burger)
+WHEEL_SPEED_LIMIT = V_CRUISE  # m/s per wheel (hardware cap is about 0.22)
+
+
+def wrap_angle(angle):
+    return math.atan2(math.sin(angle), math.cos(angle))
 
 
 def arena_to_odom(x, y, start_x, start_y, start_yaw):
@@ -66,6 +108,204 @@ def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role):
     return goal_x, goal_y, math.atan2(dy, dx)
 
 
+## Borrowed from lab 8 then modified
+def bezier_curve(p0, p1, p2, p3, t):
+    """Cubic Bezier interpolation between 4 control points."""
+    return (1 - t)**3 * p0 + 3*(1 - t)**2*t*p1 + 3*(1 - t)*t**2*p2 + t**3*p3
+
+
+def bezier_waypoints(start, yaw, goal, offset=CONTROLLED_POINT_OFFSET):
+    """
+    Cubic Bezier for the axle centre: leaves `start` along `yaw`, arrives along
+    the goal direction. It ends `offset` short of `goal`, so that the controlled
+    point (offset ahead of the axle) is on the goal when the robot gets there.
+
+    Returns [(x, y, theta)] resampled by waypoints_from_vertices.
+    """
+    gx, gy, gyaw = goal
+    end = np.array([gx - offset * math.cos(gyaw), gy - offset * math.sin(gyaw)])
+    chord = np.linalg.norm(end - start)
+    h = chord / 3.0
+    p1 = start + h * np.array([math.cos(yaw), math.sin(yaw)])
+    p2 = end - h * np.array([math.cos(gyaw), math.sin(gyaw)])
+    n = max(int(math.ceil(chord / WAYPOINT_SPACING)), 2)
+    vertices = [bezier_curve(start, p1, p2, end, t) for t in np.linspace(0.0, 1.0, n + 1)]
+    return waypoints_from_vertices(vertices)
+
+
+def waypoints_from_vertices(vertices, spacing=WAYPOINT_SPACING):
+    """Resample a vertex list into (x, y, theta) waypoints."""
+    points = []
+    for i in range(len(vertices) - 1):
+        a = np.asarray(vertices[i], dtype=float)
+        b = np.asarray(vertices[i + 1], dtype=float)
+        length = np.linalg.norm(b - a)
+        steps = max(int(length / spacing), 1)
+        for step in range(steps):
+            points.append(a + (b - a) * (step / steps))
+    points.append(np.asarray(vertices[-1], dtype=float))
+
+    # Drop near-duplicates. The threshold has to scale with `spacing`: two
+    # points a micrometre apart are a resampling artefact, but discrete
+    # curvature would read them as a turn over ~zero arc length and report
+    # thousands of 1/m, which the velocity profile then crawls through.
+    min_gap = 0.25 * spacing
+    deduped = [points[0]]
+    for p in points[1:]:
+        if np.linalg.norm(p - deduped[-1]) > min_gap:
+            deduped.append(p)
+    if np.linalg.norm(points[-1] - deduped[-1]) > 1e-9:
+        deduped.append(points[-1])     # never drop the goal
+    points = deduped
+
+    thetas = []
+    for i in range(len(points) - 1):
+        delta = points[i + 1] - points[i]
+        thetas.append(np.arctan2(delta[1], delta[0]))
+    thetas.append(thetas[-1] if thetas else 0.0)
+    return [(points[i][0], points[i][1], thetas[i]) for i in range(len(points))]
+
+
+def time_parameterise(waypoints, v0=0.0, v_cruise=V_CRUISE, a_max=A_MAX,
+                      w_max=MAX_ANGULAR, v_min=V_MIN):
+    """[(x, y, theta)] -> [(t, x, y, theta, v)] at a feasible speed profile.
+
+    v0 is the speed to start at: the speed the previous plan prescribed for
+    "now". Plans are rebuilt every cycle, so starting from 0 each time would
+    keep the reference speed near zero and the robot would never get going.
+
+    Forward pass caps acceleration out of the start, backward pass guarantees
+    we can still stop (and can slow down *before* a tight corner, which a
+    pointwise limit cannot see). The trapezoid is emergent, not special-cased.
+    """
+    points = [np.asarray(w[:2], dtype=float) for w in waypoints]
+    n = len(points)
+    if n < 2:
+        return [(0.0, waypoints[0][0], waypoints[0][1], waypoints[0][2], 0.0)]
+
+    ds = np.array([np.linalg.norm(points[i + 1] - points[i])
+                   for i in range(n - 1)])
+    kappa = path_curvature(points)
+
+    # Curvature limit. Turn rate is v * kappa (<= w_max), and the faster wheel
+    # needs v * (1 + kappa * HALF_SEPARATION) (<= WHEEL_SPEED_LIMIT): both limits
+    # matter, because v and omega share the wheels. The floor matters too: a
+    # polyline corner has effectively infinite curvature, which would otherwise
+    # stop the clock outright.
+    k = np.maximum(kappa, 1e-9)
+    v_lim = np.where(kappa > 1e-9,
+                     np.minimum(w_max / k, WHEEL_SPEED_LIMIT / (1.0 + k * HALF_SEPARATION)),
+                     v_cruise)
+    v_lim = np.clip(v_lim, min(v_min, v_cruise), v_cruise)
+
+    v = v_lim.copy()
+    v[0] = min(v0, v_lim[0])
+    for i in range(1, n):                     # forward: acceleration limit
+        v[i] = min(v[i], np.sqrt(v[i - 1]**2 + 2.0 * a_max * ds[i - 1]))
+    v[-1] = 0.0
+    for i in range(n - 2, -1, -1):            # backward: must be able to stop
+        v[i] = min(v[i], np.sqrt(v[i + 1]**2 + 2.0 * a_max * ds[i]))
+
+    t = np.zeros(n)
+    for i in range(1, n):
+        v_avg = 0.5 * (v[i - 1] + v[i])
+        t[i] = t[i - 1] + ds[i - 1] / max(v_avg, 1e-6)
+
+    return [(float(t[i]), float(points[i][0]), float(points[i][1]),
+             float(waypoints[i][2]), float(v[i]))
+            for i in range(n)]
+
+
+def path_curvature(points):
+    """Discrete curvature at each point, from the turn between neighbours."""
+    n = len(points)
+    kappa = np.zeros(n)
+    for i in range(1, n - 1):
+        before = points[i] - points[i - 1]
+        after = points[i + 1] - points[i]
+        len_b = np.linalg.norm(before)
+        len_a = np.linalg.norm(after)
+        if len_b < 1e-9 or len_a < 1e-9:
+            continue
+        # signed turn between consecutive tangents, wrapped to [-pi, pi]
+        turn = np.arctan2(after[1], after[0]) - np.arctan2(before[1], before[0])
+        turn = (turn + np.pi) % (2.0 * np.pi) - np.pi
+        kappa[i] = abs(turn) / (0.5 * (len_b + len_a))
+    if n > 2:
+        kappa[0], kappa[-1] = kappa[1], kappa[-2]
+    return kappa
+
+
+# fillet_corners / fillet_radius_for round the corners of a polyline path (e.g. one
+# with obstacle-avoidance vertices). A two-point start->goal path has no corners, so
+# the plan above does not use them; they are kept for later.
+def fillet_corners(vertices, spacing=WAYPOINT_SPACING,
+                   max_radius=FILLET_RADIUS):
+    """Round each corner with a cubic Bezier, sized from the corner angle.
+
+    Sampled at roughly `spacing` so the later resample cannot flatten the arc
+    back into a polygon -- the velocity profile reads curvature off these
+    points, and a polygon has none along its chords and spikes at its joins.
+    """
+    if len(vertices) < 3:
+        return [np.asarray(v, dtype=float) for v in vertices]
+
+    smoothed = [np.asarray(vertices[0], dtype=float)]
+    for i in range(1, len(vertices) - 1):
+        previous = np.asarray(vertices[i - 1], dtype=float)
+        corner = np.asarray(vertices[i], dtype=float)
+        following = np.asarray(vertices[i + 1], dtype=float)
+
+        into = previous - corner
+        out_of = following - corner
+        into_len = np.linalg.norm(into)
+        out_len = np.linalg.norm(out_of)
+        if into_len < 1e-9 or out_len < 1e-9:
+            smoothed.append(corner)
+            continue
+
+        into_u = into / into_len
+        out_u = out_of / out_len
+        # angle between the legs; the direction change is pi minus that
+        cos_legs = float(np.clip(np.dot(into_u, out_u), -1.0, 1.0))
+        turn = np.pi - np.arccos(cos_legs)
+
+        wanted = fillet_radius_for(turn)
+        # Never eat more than half a leg, or neighbouring fillets collide.
+        radius = min(max(wanted, 0.0), max_radius, into_len / 2.0, out_len / 2.0)
+        # Short legs would cap the radius down to a micro-arc whose curvature
+        # is far worse than the sharp corner it replaces. Leave those alone
+        # and let the velocity profile slow down through them instead.
+        if radius < MIN_FILLET:
+            smoothed.append(corner)
+            continue
+
+        p0 = corner + radius * into_u
+        p3 = corner + radius * out_u
+        n = max(int(np.ceil(2.0 * radius / spacing)), 4)
+        for t in np.linspace(0.0, 1.0, n):
+            smoothed.append(bezier_curve(p0, corner, corner, p3, t))
+
+    smoothed.append(np.asarray(vertices[-1], dtype=float))
+    return smoothed
+
+
+def fillet_radius_for(turn_angle, v_cruise=V_CRUISE, w_max=MAX_ANGULAR):
+    """Smallest fillet that still allows `v_cruise` through the corner.
+
+    The cubic fillet below is not a circular arc; its peak curvature is
+    (8/3) * sin(d/2) / (r * cos(d/2)^2) for a direction change d. Holding
+    cruise speed needs curvature <= w_max / v_cruise, so invert for r.
+    """
+    half = 0.5 * abs(turn_angle)
+    if half < 1e-6:
+        return 0.0
+    if half >= 0.5 * np.pi - 1e-6:        # reversal, no radius is enough
+        return FILLET_RADIUS
+    peak = (8.0 / 3.0) * np.sin(half) / (np.cos(half) ** 2)
+    return peak * v_cruise / w_max
+
+
 class PathPlanningNode(Node):
     def __init__(self):
         super().__init__('path_planning_node')
@@ -76,17 +316,26 @@ class PathPlanningNode(Node):
         self.declare_parameter('robot_start_x', ROBOT_START_X)
         self.declare_parameter('robot_start_y', ROBOT_START_Y)
         self.declare_parameter('robot_start_yaw', ROBOT_START_YAW)
+        self.declare_parameter('cruise_speed', V_CRUISE)
+        self.declare_parameter('controlled_point_offset', CONTROLLED_POINT_OFFSET)
         self.bot = self.get_parameter('bot_name').value
         self.odom_frame = self.get_parameter('odom_frame').value
         self.base_frame = self.get_parameter('base_frame').value
         self.start_x = self.get_parameter('robot_start_x').value
         self.start_y = self.get_parameter('robot_start_y').value
         self.start_yaw = self.get_parameter('robot_start_yaw').value
+        self.cruise_speed = self.get_parameter('cruise_speed').value
+        self.offset = self.get_parameter('controlled_point_offset').value
 
         self.opponent_position = None
         self.last_opponent_time = None
         self.game_state = 'IDLE'
         self.role = 'idle'
+
+        # the previous trajectory, so the next one can start at its current speed
+        self.prev_t = None
+        self.prev_v = None
+        self.prev_start = None
 
         game_qos = QoSProfile(depth=1)
         game_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
@@ -137,9 +386,13 @@ class PathPlanningNode(Node):
     def role_callback(self, msg):
         self.role = msg.data
 
-    def create_waypoint(self, x, y, yaw, header):
+    def create_waypoint(self, x, y, yaw, stamp):
+        # Every waypoint owns its header. ROS 2 Python messages store the object
+        # you assign instead of copying it, so sharing one Header between
+        # waypoints would give them all the same stamp.
         waypoint = PoseStamped()
-        waypoint.header = header
+        waypoint.header.frame_id = self.odom_frame
+        waypoint.header.stamp = stamp
         waypoint.pose.position.x = float(x)
         waypoint.pose.position.y = float(y)
         waypoint.pose.position.z = 0.0
@@ -147,6 +400,26 @@ class PathPlanningNode(Node):
         waypoint.pose.orientation.w = math.cos(yaw / 2.0)
         return waypoint
 
+    # ------------------------------------------------------------------
+    # reference-speed bookkeeping (see module docstring)
+    # ------------------------------------------------------------------
+    def reference_speed(self, now):
+        """Speed the previous trajectory prescribes for the current time."""
+        if self.prev_t is None:
+            return 0.0
+        elapsed = (now - self.prev_start).nanoseconds * 1e-9
+        return float(np.interp(elapsed, self.prev_t, self.prev_v))
+
+    def reset_reference(self):
+        self.prev_t = None
+        self.prev_v = None
+        self.prev_start = None
+
+    def publish_empty(self, path):
+        self.reset_reference()
+        self.path_pub.publish(path)
+
+    # ------------------------------------------------------------------
     def planning_callback(self):
         now = self.get_clock().now()
         path = Path()
@@ -154,12 +427,12 @@ class PathPlanningNode(Node):
         path.header.frame_id = self.odom_frame
 
         if not can_move(self.game_state, self.role):
-            self.path_pub.publish(path)
+            self.publish_empty(path)
             return
 
         robot_pose = self.get_pose()
         if robot_pose is None or self.opponent_position is None:
-            self.path_pub.publish(path)
+            self.publish_empty(path)
             return
 
         opponent_age = (now - self.last_opponent_time).nanoseconds * 1e-9
@@ -170,27 +443,65 @@ class PathPlanningNode(Node):
                 throttle_duration_sec=0.5
             )
 
-            self.path_pub.publish(path)
+            self.publish_empty(path)
             return
 
         robot_x, robot_y, robot_yaw = robot_pose
         opponent_x, opponent_y = self.opponent_position
         if not all(math.isfinite(value) for value in (
                 robot_x, robot_y, robot_yaw, opponent_x, opponent_y)):
-            self.path_pub.publish(path)
+            self.publish_empty(path)
             return
 
         goal = calculate_goal(
             robot_x, robot_y, opponent_x, opponent_y, self.role)
         if goal is None:
+            self.publish_empty(path)
+            return
+        goal_x, goal_y, goal_yaw = goal
+
+        # The curve is for the axle centre, which ends `offset` behind the goal.
+        end_x = goal_x - self.offset * math.cos(goal_yaw)
+        end_y = goal_y - self.offset * math.sin(goal_yaw)
+        # How far ahead of the robot the end point is along the pursue/flee direction.
+        # (Not its bearing from the robot: a robot that is not facing the opponent sees
+        # the end point at any angle, so a pursuer inside STANDOFF would not hold still.)
+        along = ((end_x - robot_x) * math.cos(goal_yaw)
+                 + (end_y - robot_y) * math.sin(goal_yaw))
+        bearing = wrap_angle(math.atan2(end_y - robot_y, end_x - robot_x) - robot_yaw)
+
+        if along < MIN_TRAJ_LENGTH or abs(bearing) > PIVOT_ANGLE:
+            # Hold still (goal reached or behind us), or pivot first: identical
+            # stamps select actuation's untimed goal tracking.
+            self.reset_reference()
+            path.poses = [
+                self.create_waypoint(robot_x, robot_y, robot_yaw, now.to_msg()),
+                self.create_waypoint(goal_x, goal_y, goal_yaw, now.to_msg()),
+            ]
             self.path_pub.publish(path)
             return
 
-        # Identical stamps intentionally select untimed goal tracking.
-        path.poses = [
-            self.create_waypoint(robot_x, robot_y, robot_yaw, path.header),
-            self.create_waypoint(*goal, path.header),
-        ]
+        waypoints = bezier_waypoints(
+            np.array([robot_x, robot_y]), robot_yaw, goal, self.offset)
+        timed = time_parameterise(
+            waypoints,
+            v0=self.reference_speed(now),
+            v_cruise=self.cruise_speed,
+            w_max=MAX_ANGULAR,
+        )
+        ts, xs, ys, thetas, vs = zip(*timed)
+
+        self.prev_t = np.array(ts)
+        self.prev_v = np.array(vs)
+        self.prev_start = now
+
+        for t, x, y, theta in zip(ts, xs, ys, thetas):
+            # actuation tracks the point `offset` ahead of the axle
+            stamp = (now + Duration(seconds=float(t))).to_msg()
+            path.poses.append(self.create_waypoint(
+                x + self.offset * math.cos(theta),
+                y + self.offset * math.sin(theta),
+                theta, stamp))
         self.path_pub.publish(path)
 
 
