@@ -26,6 +26,8 @@ defence it also stops on a stale/empty plan, missing pose or wrong frame.
 Moves only with a valid role in PLAYING, or as evader in HOLD (common.can_move).
 Drives forward only; turns in place when the goal is behind.
 Speed limits: |v| <= v_max, |omega| <= w_max, and the faster wheel <= wheel_max.
+Arena guard: stops whenever the plan leaves the arena, whatever planner made it
+(see path_stays_in_arena and the arena_* parameters).
 Every other case publishes a zero Twist.
 
 """
@@ -137,6 +139,40 @@ def sample_plan(times, xs, ys, t):
     return xd, yd, xd_dot, yd_dot
 
 
+def odom_to_arena(x, y, start_x, start_y, start_yaw):
+    """Transform a point from odom coordinates into arena coordinates."""
+    c = math.cos(start_yaw)
+    s = math.sin(start_yaw)
+    return start_x + c * x - s * y, start_y + s * x + c * y
+
+
+def wall_distance(arena_x, arena_y, width, height):
+    """Distance from an arena-frame point to the nearest wall (negative = outside)."""
+    return min(arena_x, width - arena_x, arena_y, height - arena_y)
+
+
+def path_stays_in_arena(xs, ys, width, height, margin,
+                        start_x, start_y, start_yaw, tol=0.01):
+    """
+    Check a plan (odom-frame waypoints) against the arena, whatever made the plan.
+
+    Every waypoint must stay at least `margin` from the walls. A plan that STARTS
+    closer to a wall than that (the robot is already near it) may not get any closer
+    than it starts, so the robot can still slide along the wall or move away from
+    it; otherwise it could never leave the margin zone. The arena is a rectangle
+    (convex), so checking the waypoints also covers the straight lines between them.
+
+    Returns (ok, worst, limit): the closest approach to a wall and the limit used (m).
+    """
+    dists = [
+        wall_distance(*odom_to_arena(x, y, start_x, start_y, start_yaw), width, height)
+        for x, y in zip(xs, ys)
+    ]
+    limit = min(margin, dists[0]) - tol
+    worst = min(dists)
+    return worst >= limit, worst, limit
+
+
 # ---------------------------------------------------------------------------
 # node
 # ---------------------------------------------------------------------------
@@ -151,7 +187,7 @@ class ActuationNode(Node):
         self.declare_parameter("k1", 1.0)
         self.declare_parameter("k2", 1.0)
         self.declare_parameter("l", 0.08)              # point offset, meters
-        self.declare_parameter("v_max", 0.22)           
+        self.declare_parameter("v_max", 0.2)           
         self.declare_parameter("w_max", 2.0)
         self.declare_parameter("wheel_separation", 0.16)  # m between the wheels (Burger)
         self.declare_parameter("wheel_max", 0.22)         # m/s per wheel (Burger hardware cap)
@@ -160,6 +196,15 @@ class ActuationNode(Node):
         self.declare_parameter("k_turn", 2.0)               # -> rotate in place, omega = k*err
         self.declare_parameter("odom_frame", "odom")
         self.declare_parameter("base_frame", "base_footprint")
+        # arena guard: stop if the plan leaves the arena. Keep these identical to
+        # sense_opponent.py and the planner (the start pose places odom in the arena).
+        self.declare_parameter("arena_guard", True)
+        self.declare_parameter("arena_width", 2.0)      # m
+        self.declare_parameter("arena_height", 2.0)     # m
+        self.declare_parameter("arena_margin", 0.10)    # m; plan must stay this far from every wall
+        self.declare_parameter("robot_start_x", 1.0)
+        self.declare_parameter("robot_start_y", 1.0)
+        self.declare_parameter("robot_start_yaw", 0.0)
 
         g = self.get_parameter
         self.bot = g("bot_name").value
@@ -176,6 +221,13 @@ class ActuationNode(Node):
         self.k_turn = g("k_turn").value
         self.odom_frame = g("odom_frame").value
         self.base_frame = g("base_frame").value
+        self.arena_guard = g("arena_guard").value
+        self.arena_width = g("arena_width").value
+        self.arena_height = g("arena_height").value
+        self.arena_margin = g("arena_margin").value
+        self.start_x = g("robot_start_x").value
+        self.start_y = g("robot_start_y").value
+        self.start_yaw = g("robot_start_yaw").value
 
         # must match game_node's latched QoS or a late start never sees role/state
         latched = QoSProfile(depth=1)
@@ -326,6 +378,23 @@ class ActuationNode(Node):
         times = [Time.from_msg(p.header.stamp).nanoseconds * 1e-9 for p in self.plan.poses]
         xs = [p.pose.position.x for p in self.plan.poses]
         ys = [p.pose.position.y for p in self.plan.poses]
+
+        # arena guard: last line of defence against a plan that leaves the arena,
+        # whatever planner produced it
+        if self.arena_guard:
+            ok, worst, limit = path_stays_in_arena(
+                xs, ys, self.arena_width, self.arena_height, self.arena_margin,
+                self.start_x, self.start_y, self.start_yaw,
+            )
+            if not ok:
+                self.get_logger().warn(
+                    f"STOP: plan leaves the arena (comes within {worst * 100:.0f} cm "
+                    f"of a wall, limit {limit * 100:.0f} cm)",
+                    throttle_duration_sec=0.5,
+                )
+                self.stop()
+                return
+
         timed = len(times) > 1 and all(t1 > t0 for t0, t1 in zip(times, times[1:]))
         if timed:
             now = self.get_clock().now().nanoseconds * 1e-9
