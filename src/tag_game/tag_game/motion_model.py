@@ -1,4 +1,4 @@
-"""Shared TurtleTag V6.0 motion model (pure NumPy, no ROS imports).
+"""Shared TurtleTag V7.0 motion model (pure NumPy, no ROS imports).
 
 Defaults are provisional model parameters, not certified hardware limits.
 Development assistance: ChatGPT; based on team actuator and Lab 8.
@@ -25,8 +25,8 @@ FOOTPRINT_RADIUS = 0.15
 BOUNDARY_BUFFER = 0.08
 HARD_WALL_MARGIN = 0.18
 TF_TIMEOUT = 0.30
-NOMINAL_ACCEL = 0.50
-NOMINAL_ANGULAR_ACCEL = 4.0
+NOMINAL_ACCEL = 0.65
+NOMINAL_ANGULAR_ACCEL = 4.5
 BRAKING_LATENCY = 0.15
 INNER_WHEEL_MIN = 0.02
 OPPONENT_SPEED_MAX = 0.22
@@ -51,7 +51,7 @@ def tracking_command(pose, desired, ff, gain, offset, v_max, w_max,
 
     pose[..., :] = axle x,y,yaw; desired/ff = offset-point position/velocity.
     gain is the Cartesian 2x2 gain in the coordinate frame being used.
-    Pivot behavior matches teammate's branch, including its 5 cm distance gate.
+    Smooth pivot/drive blend; identical mathematical controller in both nodes.
     """
     pose = np.asarray(pose, dtype=float)
     desired = np.asarray(desired, dtype=float)
@@ -65,9 +65,13 @@ def tracking_command(pose, desired, ff, gain, offset, v_max, w_max,
     delta = desired - pose[..., :2]
     angle = np.arctan2(delta[..., 1], delta[..., 0]) - pose[..., 2]
     bearing = np.arctan2(np.sin(angle), np.cos(angle))
-    pivot = (np.linalg.norm(delta, axis=-1) > 0.05) & (np.abs(bearing) > turn_angle)
-    v = np.where(pivot, 0., v)
-    w = np.where(pivot, np.clip(k_turn * bearing, -w_max, w_max), w)
+    # Smooth blend instead of a discontinuous pivot/drive threshold.
+    # Pure rotations from the reference feedforward remain possible.
+    blend = np.clip((np.abs(bearing) - 0.7*turn_angle)/(0.6*turn_angle),0.,1.)
+    blend = blend*blend*(3.-2.*blend)
+    blend = np.where(np.linalg.norm(delta,axis=-1)>0.05,blend,0.)
+    v = (1.-blend)*v
+    w = (1.-blend)*w + blend*np.clip(k_turn*bearing,-w_max,w_max)
     return motor_safe_twist(v, w, v_max, w_max, half_sep, wheel_max, inner_wheel_min)
 
 
@@ -103,19 +107,22 @@ def stopping_reserve(speed, dt, accel, latency):
 
 def motor_safe_twist(v, w, v_max, w_max, half_sep, wheel_max,
                      inner_wheel_min=INNER_WHEEL_MIN):
-    """Conservative forward-arc/pivot policy, not a measured motor deadband.
+    """Continuous wheel saturation, no unmeasured hard motor deadband.
 
-    Tight commands with counter-rotating wheels become pivots. For forward
-    arcs reduce turn rate to avoid demanding a nearly stationary inner wheel
-    when moving faster than inner_wheel_min. Small straight speeds remain
-    possible for starting/braking. Zero disables this additional policy.
+    inner_wheel_min is retained as a nominal sampling/soft-cost parameter.
+    Counter-rotating wheels during pivots and transitions are permitted.
+    Actual motor limits remain provisional and must be verified physically.
     """
-    v, w = limit_twist(np.maximum(0., v), w, v_max, w_max, half_sep, wheel_max)
-    if inner_wheel_min <= 0:
-        return v, w
-    pivot = (np.abs(w)*half_sep >= v) & (np.abs(w)*half_sep > 0.)
-    w_arc = np.sign(w)*np.minimum(np.abs(w), np.maximum(0.,v-inner_wheel_min)/half_sep)
-    return np.where(pivot,0.,v), np.where(pivot,w,w_arc)
+    return limit_twist(np.maximum(0.,v),w,v_max,w_max,half_sep,wheel_max)
+
+
+def limited_tracking(pose, desired, ff, gain, offset, v_max, w_max,
+                     half_sep, wheel_max, turn_angle, k_turn, inner_wheel_min,
+                     previous_v, previous_w, accel, angular_accel, dt):
+    v,w=tracking_command(pose,desired,ff,gain,offset,v_max,w_max,half_sep,
+                         wheel_max,turn_angle,k_turn,inner_wheel_min)
+    pv,pw=limit_twist(np.maximum(0.,previous_v),previous_w,v_max,w_max,half_sep,wheel_max)
+    return ramp_twist(pv,pw,v,w,accel,angular_accel,dt)
 
 
 def walls(xy, size):
@@ -181,9 +188,7 @@ def safe_wall_command(pose,v,w,dt,accel,latency,size,hard_margin,footprint,
         mid=(lo+hi)/2
         if wall_command_ok(pose,v*mid,w*mid,dt,accel,latency,size,floor): lo=mid
         else: hi=mid
-    # A shortened mixed arc can reintroduce a near-stationary inner wheel.
-    # Prefer a footprint-safe pivot over that command.
-    if (lo<0.05 or abs(v*lo)<0.01 or
-            (abs(w)>1e-10 and v*lo-abs(w*lo)*half_sep<inner_wheel_min)):
+    # If the remaining safe translation is negligible, allow a footprint-safe pivot.
+    if lo<0.05 or abs(v*lo)<0.01:
         return 0.,float(w)
     return float(v*lo),float(w*lo)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TurtleTag V6.0: wheel- and boundary-constrained predictive pursuit/evasion planner.
+"""TurtleTag V7.0: wheel- and boundary-constrained predictive pursuit/evasion planner.
 
 Drop-in replacement for tag_game/path_planning_node.py. Publishes ONLY
 nav_msgs/Path on /<bot_name>/plan, in odom coordinates. Each waypoint has
@@ -22,12 +22,13 @@ from itertools import product
 import numpy as np
 
 from tag_game.common import can_move
+from tag_game.pose_velocity import PoseVelocity
 from tag_game.motion_model import (
     V_MAX, W_MAX, WHEEL_MAX, WHEEL_SEPARATION, OFFSET, K1, K2,
     TURN_ANGLE, K_TURN, TAG_RADIUS, OPPONENT_CLEARANCE,
     ARENA_WIDTH, ARENA_LENGTH, START_X, START_Y, START_YAW,
     FOOTPRINT_RADIUS, BOUNDARY_BUFFER, HARD_WALL_MARGIN, TF_TIMEOUT,
-    limit_twist, wheel_demand, tracking_command, ramp_twist, advance_unicycle,
+    limit_twist, wheel_demand, tracking_command, limited_tracking, ramp_twist, advance_unicycle,
     stopping_reserve, NOMINAL_ACCEL, NOMINAL_ANGULAR_ACCEL, BRAKING_LATENCY,
     INNER_WHEEL_MIN, motor_safe_twist, walls, wall_floor, arc_wall_min, wall_command_ok,
 )
@@ -46,7 +47,7 @@ if rclpy is not None:
     from rclpy.time import Time
     import tf2_ros
     from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
-    from geometry_msgs.msg import PointStamped, PoseStamped
+    from geometry_msgs.msg import PointStamped, PoseStamped, Twist
     from nav_msgs.msg import Odometry, Path
     from std_msgs.msg import String
 
@@ -68,7 +69,7 @@ class PlannerConfig:
     boundary_buffer: float = BOUNDARY_BUFFER
     hard_wall_margin: float = HARD_WALL_MARGIN
     recovery_enabled: bool = True
-    # Match the shared V6 actuator configuration, not motor commands.
+    # Match the shared V7 actuator configuration, not motor commands.
     offset: float = OFFSET
     tracking_k1: float = K1
     tracking_k2: float = K2
@@ -310,13 +311,15 @@ class PursuitEvasionPlanner:
         self.escape_goal = None
         self.escape_role = None
         self.previous_pose = None
+        self.previous_controls = None
 
     def reset_strategy(self):
         self.escape_goal = None
         self.escape_role = None
         self.previous_pose = None
+        self.previous_controls = None
 
-    def _rollout(self, pose, measured_v, measured_w, return_controls=False, opponent=None, velocity=None, route_goal=None):
+    def _rollout(self, pose, measured_v, measured_w, return_controls=False, opponent=None, velocity=None, route_goal=None, warm_shift=1):
         c = self.cfg
         # Add heading-feedback candidates, including both tangent directions,
         # inward/corner diagonals, and pursuit/escape-relative bearings.
@@ -333,6 +336,12 @@ class PursuitEvasionPlanner:
         first = np.vstack((self.first,np.zeros((guided,2))))
         second = np.vstack((self.second,np.zeros((guided,2))))
         switch = np.r_[self.switch_step,np.zeros(guided)]
+        # Warm-start from the previous selected nominal controls, shifted in time.
+        warm = self.previous_controls
+        if warm is not None:
+            first = np.vstack((np.zeros((1,2)),first))
+            second = np.vstack((np.zeros((1,2)),second))
+            switch = np.r_[0,switch]
         n = len(first)
         centers = np.empty((n, len(self.times), 3))
         centers[:, 0, :] = pose
@@ -350,11 +359,14 @@ class PursuitEvasionPlanner:
             error = wrap_angle(headings-centers[-guided:,k,2])
             # At 180 degrees always choose a deterministic turn direction.
             error = np.where(np.abs(np.abs(error)-np.pi)<1e-8,np.pi,error)
-            u[-guided:,0] = np.where(np.abs(error)>0.25,0.,c.nominal_v_max)
+            # Curved movement for moderate errors, pivot only for large errors.
+            u[-guided:,0] = c.nominal_v_max*np.clip(np.cos(error),0.,1.)**1.5
             u[-guided:,1] = np.clip(3.0*error,-c.nominal_w_max,c.nominal_w_max)
             u[-guided:,0],u[-guided:,1] = motor_safe_twist(
                 u[-guided:,0],u[-guided:,1],c.nominal_v_max,c.nominal_w_max,
                 c.half_sep,c.wheel_max,c.inner_wheel_min)
+            if warm is not None:
+                u[0] = warm[min(k+1+warm_shift,len(warm)-1)]
             if k >= len(self.times)-1-int(math.ceil(c.terminal_brake_time/c.waypoint_dt-1e-9)):
                 u = np.zeros_like(u)
             new_v, new_w = ramp_twist(v, w, u[:,0], u[:,1], c.nominal_accel,
@@ -368,8 +380,8 @@ class PursuitEvasionPlanner:
         result = (centers, smooth, effort / (len(self.times)-1))
         return (*result, controls) if return_controls else result
 
-    def _simulate_tracking(self, pose, references, frame_yaw=0.0, return_controls=False):
-        """Simulate the shared V6 actuator with the same pivot and wheel limits.
+    def _simulate_tracking(self, pose, references, frame_yaw=0.0, return_controls=False, initial_cmd=(0.,0.)):
+        """Simulate the shared V7 actuator with the same pivot and wheel limits.
 
         Timer phase, delay, slip and physical acceleration remain approximations.
         """
@@ -385,6 +397,7 @@ class PursuitEvasionPlanner:
         ca, sa = math.cos(frame_yaw), math.sin(frame_yaw)
         rot = np.array([[ca, -sa], [sa, ca]])
         gain = rot @ np.diag([c.tracking_k1, c.tracking_k2]) @ rot.T
+        pv,pw = initial_cmd
         for j in range(len(self.model_times)-1):
             k = j // self.substeps
             frac = ((j % self.substeps)*c.tracking_dt + c.stamp_lead)/c.waypoint_dt
@@ -394,9 +407,11 @@ class PursuitEvasionPlanner:
             actual = point_offset(states[:, j], c.offset)
             error = desired - actual
             max_error = np.maximum(max_error, np.linalg.norm(error, axis=1))
-            v, w = tracking_command(states[:,j], desired, ff, gain, c.offset,
+            v, w = limited_tracking(states[:,j], desired, ff, gain, c.offset,
                                     c.actuator_v_max, c.actuator_w_max, c.half_sep,
-                                    c.wheel_max, c.turn_in_place_angle, c.k_turn, c.inner_wheel_min)
+                                    c.wheel_max, c.turn_in_place_angle, c.k_turn, c.inner_wheel_min,
+                                    pv,pw,c.nominal_accel,c.nominal_angular_accel,c.tracking_dt)
+            pv,pw=v,w
             commands[:,j,0], commands[:,j,1] = v, w
             min_v = np.minimum(min_v, v)
             states[:, j+1] = advance_unicycle(states[:, j], v, w, c.tracking_dt)
@@ -579,7 +594,7 @@ class PursuitEvasionPlanner:
         return 4.0*end+2.4*soon+1.8*err
 
     def plan(self, pose, opponent_position, opponent_velocity, role,
-             measured_v=0.0, measured_w=0.0, hold=False, frame_yaw=0.0, measured_opponent=None):
+             measured_v=0.0, measured_w=0.0, hold=False, frame_yaw=0.0, measured_opponent=None, initial_cmd=None, warm_shift=1):
         """Choose a timed path, or return None if no feasible candidate."""
         c = self.cfg
         self.last_rejection = ''
@@ -625,7 +640,8 @@ class PursuitEvasionPlanner:
 
         # 1. Generate physically feasible nominal center trajectories.
         route = self._boundary_route(pose,opponent,velocity,role)
-        centers, smooth, effort, nominal_u = self._rollout(pose, measured_v, measured_w, True, opponent, velocity,route)
+        initial_cmd = (measured_v,measured_w) if initial_cmd is None else initial_cmd
+        centers, smooth, effort, nominal_u = self._rollout(pose, measured_v, measured_w, True, opponent, velocity,route,warm_shift)
         total = len(centers)
         refs = point_offset(centers, c.offset)
 
@@ -644,10 +660,10 @@ class PursuitEvasionPlanner:
         if not np.any(keep):
             self.last_rejection = 'no nominal trajectory fits inside the arena inset'
             return None
-        centers, refs, smooth, effort = centers[keep], refs[keep], smooth[keep], effort[keep]
+        centers, refs, smooth, effort, nominal_u = (a[keep] for a in (centers,refs,smooth,effort,nominal_u))
 
         # 2. Simulate the exact shared actuator, not merely the nominal curve.
-        tracked, min_v, error, commands = self._simulate_tracking(pose, refs, frame_yaw, True)
+        tracked, min_v, error, commands = self._simulate_tracking(pose, refs, frame_yaw, True, initial_cmd)
         # Validate every executed arc, including a directional stopping extension.
         # All accepted commands also pass the live actuator's wall guard in
         # the ideal model (live guard may be stricter after disturbances).
@@ -659,8 +675,8 @@ class PursuitEvasionPlanner:
         if not np.any(keep):
             self.last_rejection = 'no candidate passes modeled tracking/boundary checks'
             return None
-        centers, refs, smooth, effort, tracked = (
-            a[keep] for a in (centers, refs, smooth, effort, tracked))
+        centers, refs, smooth, effort, tracked, nominal_u, commands = (
+            a[keep] for a in (centers, refs, smooth, effort, tracked, nominal_u, commands))
 
         # 3. Predict opponent under multiple plausible motion hypotheses.
         predictions = self._opponent_hypotheses(opponent, velocity, tracked, role, hold)
@@ -683,8 +699,8 @@ class PursuitEvasionPlanner:
         if not np.any(keep):
             self.last_rejection = 'no candidate preserves observed opponent clearance'
             return None
-        centers, refs, smooth, effort, tracked, predictions, distances = (
-            a[keep] for a in (centers, refs, smooth, effort, tracked, predictions, distances))
+        centers, refs, smooth, effort, tracked, predictions, distances, nominal_u, commands = (
+            a[keep] for a in (centers, refs, smooth, effort, tracked, predictions, distances, nominal_u, commands))
 
         # Receding-horizon anti-procrastination: a plan that waits at the
         # start then drives in its second stage can be reselected forever.
@@ -707,8 +723,8 @@ class PursuitEvasionPlanner:
             if heading_error < 0.35 and np.any(aligned_drive):
                 useful = aligned_drive
         if (role == 'evader' or d0 >= c.tag_radius) and np.any(useful):
-            centers, refs, smooth, effort, tracked, predictions, distances = (
-                a[useful] for a in (centers, refs, smooth, effort, tracked, predictions, distances))
+            centers, refs, smooth, effort, tracked, predictions, distances, nominal_u, commands = (
+                a[useful] for a in (centers, refs, smooth, effort, tracked, predictions, distances, nominal_u, commands))
 
         # 4. Score actual modeled motion rather than nominal waypoint motion.
         d = distances[:, :, 1:]  # current separation is identical for all candidates
@@ -751,6 +767,21 @@ class PursuitEvasionPlanner:
                      + 1.8*danger + 1.7*collision_risk + 0.70*wall_cost + 1.0*corner_cost
                      + 0.9*orientation_risk + (0.35 if route is not None else 1.0)*self._corner_escape_cost(pose,opponent,velocity,tracked)
                      + 0.012*smooth + 0.025*effort - 0.025*progress)
+        # Reward useful near-term movement rather than speed promised late in horizon.
+        n_early = min(commands.shape[1], max(1,round(0.6/c.tracking_dt)))
+        early_v = commands[:,:n_early,0].mean(axis=1)/c.actuator_v_max
+        early_w = np.abs(commands[:,:n_early,1]).mean(axis=1)/c.actuator_w_max
+        # Soft cost on near-stationary inner wheel, never a discontinuous mode switch.
+        inner = np.abs(commands[...,0]-c.half_sep*np.abs(commands[...,1]))
+        tight = ((commands[...,0]>0.035)&(inner<c.inner_wheel_min)).mean(axis=1)
+        score += -0.30*early_v + 0.035*early_w + 0.08*tight
+        if self.previous_controls is not None:
+            old=self.previous_controls
+            idx=np.minimum(np.arange(nominal_u.shape[1])+warm_shift,len(old)-1)
+            compare=min(7,len(idx))
+            diff=nominal_u[:,:compare]-old[idx[:compare]]
+            score += 0.13*np.mean(np.abs(diff[...,0])/c.actuator_v_max +
+                                  0.5*np.abs(diff[...,1])/c.actuator_w_max,axis=1)
         score += self._route_cost(pose,route,tracked,role)
         if recovery:
             # Favor opening wall clearance and inward heading. Still obey the
@@ -770,6 +801,7 @@ class PursuitEvasionPlanner:
         strategic = self._strategic_cost(tracked[shortlist,-1],predictions[shortlist,:,-1],velocity,role)
         score[shortlist] += (0.18 if role == 'pursuer' else 0.30)*strategic
         i = int(shortlist[np.argmin(score[shortlist])])
+        self.previous_controls = nominal_u[i].copy()
         return PlanResult(self.times.copy(), centers[i], refs[i], tracked[i], float(score[i]),
                           len(score), total, float(distances[i, 0].min()),
                           float(distances[i].min()), float(first_capture[i, 0]))
@@ -825,6 +857,10 @@ class PathPlanningNode(Node):
         self.last_opponent_time = None
         self.pose_stamp = None
         self.opponent_stamp = None
+        self.velocity_estimator = PoseVelocity()
+        self.applied_cmd = None
+        self.applied_time = None
+        self.last_plan_time = None
         self.measured_v = 0.0
         self.measured_w = 0.0
         self.game_state = 'IDLE'
@@ -833,6 +869,7 @@ class PathPlanningNode(Node):
 
         game_qos = QoSProfile(depth=1)
         game_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
+        self.create_subscription(Twist, f'/{self.bot}/applied_cmd', self.command_callback, 10)
         self.create_subscription(Odometry, 'odom', self.pose_callback, qos_profile_sensor_data)
         self.create_subscription(PointStamped, 'opponent_position', self.opponent_callback, 10)
         self.create_subscription(String, '/game/state', self.game_state_callback, game_qos)
@@ -841,7 +878,7 @@ class PathPlanningNode(Node):
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.path_pub = self.create_publisher(Path, f'/{self.bot}/plan', 10)
         self.create_timer(1.0 / self.planning_rate, self.planning_callback)
-        self.get_logger().info(f'TurtleTag V6.0 planner for {self.bot}; arena '
+        self.get_logger().info(f'TurtleTag V7.0 planner for {self.bot}; arena '
                                f'{self.cfg.arena_width:.2f} x {self.cfg.arena_length:.2f} m, '
                                f'center inset={self.cfg.center_margin:.2f} m, '
                                f'footprint={self.cfg.footprint_radius:.2f} m; recovery enabled. '
@@ -858,8 +895,7 @@ class PathPlanningNode(Node):
             self.robot_pose = None
             return
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
-        v, w = msg.twist.twist.linear.x, msg.twist.twist.angular.z
-        if (not all(math.isfinite(a) for a in (p.x,p.y,q.x,q.y,q.z,q.w,v,w))
+        if (not all(math.isfinite(a) for a in (p.x,p.y,q.x,q.y,q.z,q.w))
                 or q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w < 1e-8):
             self.robot_pose = None
             return
@@ -877,8 +913,18 @@ class PathPlanningNode(Node):
         yaw = math.atan2(2.0*(q.w*q.z+q.x*q.y), 1.0-2.0*(q.y*q.y+q.z*q.z))
         x, y = odom_to_arena(p.x,p.y,self.start_x,self.start_y,self.start_yaw)
         self.robot_pose = np.array([x, y, float(wrap_angle(yaw+self.start_yaw))])
-        self.measured_v, self.measured_w = v, w
+        twist = self.velocity_estimator.update(stamp,p.x,p.y,yaw)
+        if twist is None:
+            self.robot_pose = None
+            return
+        self.measured_v, self.measured_w = twist
         self.last_pose_time, self.pose_stamp = receipt, stamp
+
+    def command_callback(self,msg):
+        v,w=msg.linear.x,msg.angular.z
+        if all(map(math.isfinite,(v,w))):
+            self.applied_cmd=(v,w)
+            self.applied_time=self.get_clock().now().nanoseconds*1e-9
 
     def opponent_callback(self, msg):
         if msg.header.frame_id != 'arena':
@@ -901,10 +947,12 @@ class PathPlanningNode(Node):
 
     def game_state_callback(self, msg):
         if self.game_state != msg.data:
+            continuing=movement_allowed(self.game_state,self.role) and movement_allowed(msg.data,self.role)
             self.game_state = msg.data
-            self.planner.reset_strategy()
-            self.last_game_change = self.get_clock().now().nanoseconds*1e-9
-            self.empty_path()
+            if not continuing:
+                self.planner.reset_strategy()
+                self.last_game_change = self.get_clock().now().nanoseconds*1e-9
+                self.empty_path()
 
     def role_callback(self, msg):
         if self.role != msg.data:
@@ -983,7 +1031,7 @@ class PathPlanningNode(Node):
             self.empty_path()
             return
         opponent, velocity = estimate
-        hold = self.game_state == 'HOLD'
+        hold = self.game_state in ('HOLD','SEPARATING')
         if hold:
             opponent = self.opponent_position.copy()
         pose = self.current_tf_pose(now)
@@ -994,7 +1042,9 @@ class PathPlanningNode(Node):
         start = time.perf_counter()
         result = self.planner.plan(pose, opponent, velocity, self.role,
                                    self.measured_v, self.measured_w, hold, self.start_yaw,
-                                   measured_opponent=self.opponent_position)
+                                   measured_opponent=self.opponent_position,
+                                   initial_cmd=self.applied_cmd if self.applied_time is not None and 0<=now-self.applied_time<0.25 else (self.measured_v,self.measured_w),
+                                   warm_shift=max(1,round((now-self.last_plan_time)/self.cfg.waypoint_dt)) if self.last_plan_time is not None else 1)
         elapsed = time.perf_counter() - start
         publish_time = self.get_clock().now()
         if (elapsed > self.max_planning_time
@@ -1022,6 +1072,7 @@ class PathPlanningNode(Node):
                      (trajectory_start+Duration(nanoseconds=int(round(t*1e9)))).to_msg())
                      for x,y,yaw,t in zip(xs,ys,yaws,result.times)]
         self.path_pub.publish(path)
+        self.last_plan_time=now
         self.get_logger().info(f'{self.role}: {result.feasible_count}/{result.candidate_count} feasible, '
                                f'{elapsed*1000:.1f} ms, nominal min range '
                                f'{result.nominal_min_distance:.2f} m, '

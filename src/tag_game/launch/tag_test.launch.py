@@ -1,4 +1,4 @@
-"""TurtleTag V6 stack. Keep hardware bringup in a separate terminal.
+"""TurtleTag V7 stack. Keep hardware bringup in a separate terminal.
 
 Default commands are remapped to /debug/cmd_vel for motor-disconnected tests.
 Only set cmd_vel_topic:=/cmd_vel after completing supervised validation.
@@ -24,6 +24,7 @@ BAG_TOPICS = [
     '/scan', '/odom', '/tf', '/tf_static', '/joint_states',
     '/opponent_position', '/range_to_opponent', '/tyler/plan',
     '/cmd_vel', '/game/state', '/tyler/role', '/game/tag_event', '/game/score',
+    '/game/command','/tyler/maneuver','/tyler/maneuver_result','/tyler/applied_cmd',
 ]
 
 
@@ -77,7 +78,8 @@ def build_nodes(context):
                            l=cfg.offset, v_max=v_max, w_max=w_max, wheel_separation=cfg.wheel_separation,
                            wheel_max=cfg.wheel_max, turn_in_place_angle=cfg.turn_in_place_angle,
                            k_turn=cfg.k_turn, tf_timeout=number('tf_timeout'),
-                           nominal_accel=cfg.nominal_accel, braking_latency=cfg.braking_latency)
+                           nominal_accel=cfg.nominal_accel, nominal_angular_accel=cfg.nominal_angular_accel,
+                           braking_latency=cfg.braking_latency,scan_timeout=number('scan_timeout'))
     topic = arg('cmd_vel_topic')
     if topic not in ('/cmd_vel','/debug/cmd_vel'):
         raise ValueError('cmd_vel_topic must be /debug/cmd_vel or /cmd_vel')
@@ -91,7 +93,11 @@ def build_nodes(context):
              parameters=[actuator_params], remappings=[('cmd_vel', topic)]),
         Node(package='tag_game', executable='game_node', output='screen', emulate_tty=True,
              parameters=[{'tag_radius':cfg.tag_radius,'tag_data_timeout':number('sensor_timeout'),
-                          'range_timeout_sec':number('range_timeout_sec')}], condition=IfCondition(LaunchConfiguration('game'))),
+                          'range_timeout_sec':number('range_timeout_sec'),
+                          'hold_sec':number('hold_sec'),'separation_factor':number('separation_factor'),
+                          'separation_confirm_sec':number('separation_confirm_sec'),
+                          'separation_timeout':number('separation_timeout'),'spin_timeout':number('spin_timeout'),
+                          'reset_timeout':number('reset_timeout')}], condition=IfCondition(LaunchConfiguration('game'))),
         ExecuteProcess(cmd=['ros2','bag','record','-o',arg('bag')]+bag_topics,
                        output='screen', condition=IfCondition(LaunchConfiguration('record'))),
     ]
@@ -107,7 +113,9 @@ def generate_launch_description():
         'tag_radius':TAG_RADIUS, 'opponent_clearance':OPPONENT_CLEARANCE,
         'footprint_radius':FOOTPRINT_RADIUS, 'boundary_buffer':BOUNDARY_BUFFER,
         'hard_wall_margin':HARD_WALL_MARGIN, 'tf_timeout':TF_TIMEOUT,
-        'sensor_timeout':0.75,'range_timeout_sec':3.0,'wall_margin':0.0,
+        'sensor_timeout':0.75,'range_timeout_sec':3.0,'wall_margin':0.0,'scan_timeout':0.35,
+        'hold_sec':6.0,'separation_factor':1.25,'separation_confirm_sec':0.25,
+        'separation_timeout':30.0,'spin_timeout':18.0,'reset_timeout':90.0,
         'planning_rate':10.0,'max_planning_time':0.12, 'nominal_accel':NOMINAL_ACCEL, 'nominal_angular_accel':NOMINAL_ANGULAR_ACCEL,
         'braking_latency':BRAKING_LATENCY,
         'terminal_brake_time':0.50, 'game':'false', 'record':'false', 'bag':'run1',
