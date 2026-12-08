@@ -27,6 +27,12 @@ Clip      Whatever the goal, every path is cut where it would come within
           the last point inside; for the timed Bezier path the speed profile (v = 0 at
           the end) brings the robot to rest there. Set arena_clip:=false to disable.
 
+Evade     The evader's goal is kept inside the arena (project_goal_into_arena): a goal
+          outside is projected onto the boundary, a new goal PATH_LENGTH from the robot is
+          placed toward that projection, and this repeats until the goal is inside, so
+          the robot turns away from walls and corners instead of running into them.
+          Set project_goal:=false to flee in a straight line as before.
+
 Missing, invalid or stale inputs result in an empty path. No collision checks.
 
 Split of work: this node decides WHERE (game gate, goal, standoff) and WHEN
@@ -62,6 +68,13 @@ ARENA_WIDTH = 1.5       # m
 ARENA_HEIGHT = 2.0      # m
 PATH_WALL_MARGIN = 0.12 # m; paths are cut where they come closer than this to a wall
                         # (robot radius ~9 cm + a little).
+
+GOAL_WALL_CLEARANCE = 0.15  # m; the evader's GOAL must be at least this far inside every
+                        # wall. Keep it above PATH_WALL_MARGIN (which only cuts the path).
+                        # Larger turns away from walls earlier but gives up arena space.
+MAX_PROJECTIONS = 10    # project-and-re-aim passes before the fallback scan
+GOAL_PROJECTION_TOL = 5e-3  # m; a goal this close to the inside counts as inside
+GOAL_FALLBACK_STEP = math.radians(15)  # heading step of the head-on fallback scan
 
 PATH_LENGTH = 0.5       # meters
 STANDOFF = 0.1          # meters; pursuer aims this far short of the opponent
@@ -136,8 +149,84 @@ def clip_path_to_arena(waypoints, offset, width, height, start_x, start_y, start
     return waypoints, False
 
 
-def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role):
-    """Return (goal_x, goal_y, goal_yaw), or None if no direction exists."""
+def project_goal_into_arena(robot, goal, opponent, width, height, clearance,
+                            max_iters=MAX_PROJECTIONS):
+    """Pull an evasion goal back inside the arena. All points are (x, y) in ARENA coordinates.
+
+    The allowed area is the arena shrunk by `clearance` on every side. While the goal is
+    outside it:
+        1. project the goal onto that area's boundary (clamp x and y),
+        2. aim at the projected point from the robot and place a new goal the same
+           distance (PATH_LENGTH) from the robot in that direction.
+    Each pass turns the goal toward the room that is left. It stops when the goal is
+    inside.
+
+    A robot that flees straight into a wall (or corner) is a fixed point of this loop:
+    the projection lies on the line it already aims along, so the goal never changes.
+    That case falls back to trying headings 15, 30, ... 180 degrees to either side of the
+    original flee direction; the first angle that gives an inside goal wins, and when both
+    sides do, the goal farther from the opponent is taken (the robot slides along the
+    wall, away from the opponent).
+
+    Returns (goal, iterations, used_fallback); goal is None when no heading gives an
+    inside goal (arena smaller than the clearance allows).
+    """
+    lo_x, hi_x = clearance, width - clearance
+    lo_y, hi_y = clearance, height - clearance
+    if lo_x > hi_x or lo_y > hi_y:
+        return None, 0, False
+
+    def clamp(p):
+        return (min(max(p[0], lo_x), hi_x), min(max(p[1], lo_y), hi_y))
+
+    def inside(p):
+        c = clamp(p)
+        return abs(c[0] - p[0]) < GOAL_PROJECTION_TOL and abs(c[1] - p[1]) < GOAL_PROJECTION_TOL
+
+    rx, ry = robot
+    first_dx, first_dy = goal[0] - rx, goal[1] - ry
+    length = math.hypot(first_dx, first_dy)
+    heading = math.atan2(first_dy, first_dx)
+
+    iterations = 0
+    while not inside(goal) and iterations < max_iters:
+        px, py = clamp(goal)                      # 1. projection onto the boundary
+        dx, dy = px - rx, py - ry
+        d = math.hypot(dx, dy)
+        if d < 1e-6:                              # the robot IS the projected point
+            break
+        new_goal = (rx + length * dx / d, ry + length * dy / d)   # 2. PATH_LENGTH toward it
+        iterations += 1
+        if math.hypot(new_goal[0] - goal[0], new_goal[1] - goal[1]) < 1e-6:
+            break                                 # fixed point: head-on into a wall
+        goal = new_goal
+
+    if inside(goal):
+        return clamp(goal), iterations, False
+
+    best = None
+    for k in range(1, 13):
+        candidates = []
+        for sign in (1.0, -1.0):
+            angle = heading + sign * k * GOAL_FALLBACK_STEP
+            g = (rx + length * math.cos(angle), ry + length * math.sin(angle))
+            if inside(g):
+                candidates.append(g)
+        if candidates:
+            best = max(candidates,
+                       key=lambda g: math.hypot(g[0] - opponent[0], g[1] - opponent[1]))
+            break
+    if best is None:
+        return None, iterations, True
+    return clamp(best), iterations, True
+
+
+def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role, arena=None):
+    """Return (goal_x, goal_y, goal_yaw), or None if no direction exists.
+
+    arena = (width, height, clearance, start_x, start_y, start_yaw) makes the EVADER's goal
+    stay inside the arena (project_goal_into_arena); None leaves the goal unconstrained.
+    """
     dx = opponent_x - robot_x
     dy = opponent_y - robot_y
     distance = math.hypot(dx, dy)
@@ -155,6 +244,19 @@ def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role):
 
     goal_x = robot_x + length * dx / distance
     goal_y = robot_y + length * dy / distance
+
+    if role == 'evader' and arena is not None:
+        width, height, clearance, start_x, start_y, start_yaw = arena
+        robot = odom_to_arena(robot_x, robot_y, start_x, start_y, start_yaw)
+        goal = odom_to_arena(goal_x, goal_y, start_x, start_y, start_yaw)
+        opponent = odom_to_arena(opponent_x, opponent_y, start_x, start_y, start_yaw)
+        goal, _, _ = project_goal_into_arena(robot, goal, opponent, width, height, clearance)
+        if goal is None:
+            return None
+        goal_x, goal_y = arena_to_odom(goal[0], goal[1], start_x, start_y, start_yaw)
+        # the arrival direction follows the (moved) goal, not the original flee direction
+        return goal_x, goal_y, math.atan2(goal_y - robot_y, goal_x - robot_x)
+
     return goal_x, goal_y, math.atan2(dy, dx)
 
 
@@ -373,7 +475,9 @@ class PathPlanningNode(Node):
         self.declare_parameter('arena_width', ARENA_WIDTH)
         self.declare_parameter('arena_height', ARENA_HEIGHT)
         self.declare_parameter('path_wall_margin', PATH_WALL_MARGIN)
-        self.bot = self.get_parameter('bot_name').value
+        self.declare_parameter('project_goal', True)
+        self.declare_parameter('goal_wall_clearance', GOAL_WALL_CLEARANCE)
+        self.bot =self.get_parameter('bot_name').value
         self.odom_frame = self.get_parameter('odom_frame').value
         self.base_frame = self.get_parameter('base_frame').value
         self.start_x = self.get_parameter('robot_start_x').value
@@ -385,6 +489,8 @@ class PathPlanningNode(Node):
         self.arena_width = self.get_parameter('arena_width').value
         self.arena_height = self.get_parameter('arena_height').value
         self.path_wall_margin = self.get_parameter('path_wall_margin').value
+        self.project_goal = self.get_parameter('project_goal').value
+        self.goal_wall_clearance = self.get_parameter('goal_wall_clearance').value
 
         self.opponent_position = None
         self.last_opponent_time = None
@@ -541,8 +647,12 @@ class PathPlanningNode(Node):
             self.publish_empty(path)
             return
 
+        arena = None
+        if self.project_goal and self.arena_clip:
+            arena = (self.arena_width, self.arena_height, self.goal_wall_clearance,
+                     self.start_x, self.start_y, self.start_yaw)
         goal = calculate_goal(
-            robot_x, robot_y, opponent_x, opponent_y, self.role)
+            robot_x, robot_y, opponent_x, opponent_y, self.role, arena)
         if goal is None:
             self.publish_empty(path)
             return
