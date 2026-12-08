@@ -5,3 +5,5 @@ log/
 bianbian/
 __pycache__/
 *.pyc
+
+CLAUDE.md
