@@ -26,6 +26,8 @@ Calls (fire-and-forget, optional):
 """
 
 from enum import Enum
+import math
+from tag_game.motion_model import TAG_RADIUS
 
 import rclpy
 from rclpy.node import Node
@@ -57,10 +59,11 @@ class GameNode(Node):
         self.declare_parameter("bot_a", "tyler")
         self.declare_parameter("bot_b", "tb2")
         self.declare_parameter("first_pursuer", "tyler")
-        self.declare_parameter("tag_radius", 0.40)         # meters
+        self.declare_parameter("tag_radius", TAG_RADIUS)         # meters
         self.declare_parameter("hold_sec", 6.0)            # head start after start / each tag
         self.declare_parameter("tick_hz", 20.0)            # state-machine rate
-        self.declare_parameter("range_timeout_sec", 10.0)   # watcher on sensing
+        self.declare_parameter("range_timeout_sec", 3.0)   # watcher on sensing
+        self.declare_parameter("tag_data_timeout", 0.75)
         self.declare_parameter("tags_to_win", 0)           # 0 = endless
         # buzzer on tag. Check the values your robots support with:
         #   ros2 interface show turtlebot3_msgs/srv/Sound
@@ -81,6 +84,9 @@ class GameNode(Node):
         self.tick_hz = g("tick_hz").value
         self.range_timeout_sec = g("range_timeout_sec").value
         self.tags_to_win = g("tags_to_win").value
+        self.tag_data_timeout = g("tag_data_timeout").value
+        if not 0 < self.tag_data_timeout <= self.range_timeout_sec or not math.isfinite(self.tag_radius) or self.tag_radius <= 0:
+            raise ValueError("invalid tag/range timeout configuration")
         self.sound_enabled = g("sound_enabled").value
         self.sound_bots = list(g("sound_bots").value)
         self.sound_service = g("sound_service").value
@@ -221,6 +227,9 @@ class GameNode(Node):
 
     # callbacks 
     def on_range(self, msg):
+        if not math.isfinite(msg.data) or msg.data < 0.0:
+            self.latest_range = None
+            return
         self.latest_range = msg.data
         self.last_range_time = self.now()
 
@@ -229,6 +238,8 @@ class GameNode(Node):
         if cmd == "start":
             if self.state in (State.IDLE, State.GAME_OVER, State.ERROR):
                 self.score = {self.bot_a: 0, self.bot_b: 0}
+                self.latest_range = None
+                self.last_range_time = None
                 self.pursuer = self.first_pursuer
                 self.publish_score()
                 self.set_state(State.HOLD, "start")
@@ -249,12 +260,13 @@ class GameNode(Node):
                 self.set_state(State.PLAYING, "hold done")
 
         elif self.state == State.PLAYING:
-            if self.last_range_time is not None:
-                stale = (self.now() - self.last_range_time).nanoseconds * 1e-9
-                if stale > self.range_timeout_sec:
-                    self.set_state(State.ERROR, "lost sensing (range went stale)")
-                    return
-            if self.latest_range is not None and self.latest_range < self.tag_radius:
+            stale = ((self.now() - self.last_range_time).nanoseconds * 1e-9
+                     if self.last_range_time is not None else self.elapsed())
+            if stale < 0 or stale > self.range_timeout_sec:
+                self.set_state(State.ERROR, "lost sensing (range went stale)")
+                return
+            if (self.last_range_time is not None and stale <= self.tag_data_timeout
+                    and self.latest_range is not None and self.latest_range < self.tag_radius):
                 self.do_tag()
 
         elif self.state == State.TAG:

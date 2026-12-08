@@ -2,7 +2,8 @@
 """
 actuation_node.py -- the driver for one TurtleBot in Robot Tag.
 
-This node turns the planner's path into wheel commands. It only moves when the
+V6: shared predictive-planner controller with wheel-aware saturation.
+This node turns the planner's path into velocity commands. It only moves when the
 game allows this bot to move, tracks the path with a point-offset controller,
 and publishes a zero velocity whenever anything looks wrong (stale plan, no pose,
 invalid tracking input).
@@ -14,7 +15,7 @@ Subscribes:
   game/state  (std_msgs/String)        IDLE | HOLD | PLAYING | TAG | GAME_OVER | ERROR  (latched)
   <bot>/plan  (nav_msgs/Path)          timestamped waypoints in the odom frame, from the planner
 
-TF:actuation_node 's out-of-bounds check has unintended behavior, can you modify it  
+TF:
   odom -> base_footprint               robot pose (x, y, yaw)
 
 Publishes:
@@ -26,8 +27,8 @@ defence it also stops on a stale/empty plan, missing pose or wrong frame.
 Moves only with a valid role in PLAYING, or as evader in HOLD (common.can_move).
 Drives forward only; turns in place when the goal is behind.
 Speed limits: |v| <= v_max, |omega| <= w_max, and the faster wheel <= wheel_max.
-Arena guard: stops whenever the plan leaves the arena, whatever planner made it
-(see path_stays_in_arena and the arena_* parameters).
+Arena guard: validate reference grid and live axle footprint, then limit the
+requested swept arc with directional braking reserve. Safe pivots are allowed.
 Every other case publishes a zero Twist.
 
 """
@@ -35,16 +36,25 @@ Every other case publishes a zero Twist.
 import bisect
 import math
 
+import numpy as np
+
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, DurabilityPolicy
+from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from std_msgs.msg import String
 from geometry_msgs.msg import Twist
-from nav_msgs.msg import Path
+from nav_msgs.msg import Path, Odometry
 import tf2_ros
 
 from tag_game.common import can_move, yaw_from_quaternion
+from tag_game.motion_model import (
+    V_MAX, W_MAX, WHEEL_MAX, WHEEL_SEPARATION, OFFSET, K1, K2,
+    TURN_ANGLE, K_TURN, CONTROL_HZ, ARENA_WIDTH, ARENA_LENGTH,
+    START_X, START_Y, START_YAW, HARD_WALL_MARGIN, TF_TIMEOUT,
+    tracking_command, limit_twist, advance_unicycle, stopping_reserve,
+    NOMINAL_ACCEL, BRAKING_LATENCY, INNER_WHEEL_MIN, FOOTPRINT_RADIUS, safe_wall_command, wall_command_ok,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -96,15 +106,13 @@ def clamp_twist(v, omega, v_max, w_max, half_sep=None, wheel_max=None):
 
     Returns (v, omega).
     """
+    if half_sep is not None and wheel_max is not None:
+        return tuple(map(float, limit_twist(v, omega, v_max, w_max, half_sep, wheel_max)))
     scale = 1.0
     if abs(v) > v_max:
         scale = min(scale, v_max / abs(v))
     if abs(omega) > w_max:
         scale = min(scale, w_max / abs(omega))
-    if half_sep is not None and wheel_max is not None:
-        fastest = (abs(v) + abs(omega) * half_sep) * scale
-        if fastest > wheel_max:
-            scale *= wheel_max / fastest
     return v * scale, omega * scale
 
 
@@ -152,15 +160,15 @@ def wall_distance(arena_x, arena_y, width, height):
 
 
 def path_stays_in_arena(xs, ys, width, height, margin,
-                        start_x, start_y, start_yaw, tol=0.01):
+                        start_x, start_y, start_yaw, tol=1e-8):
     """
     Check a plan (odom-frame waypoints) against the arena, whatever made the plan.
 
-    Every waypoint must stay at least `margin` from the walls. A plan that STARTS
-    closer to a wall than that (the robot is already near it) may not get any closer
-    than it starts, so the robot can still slide along the wall or move away from
-    it; otherwise it could never leave the margin zone. The arena is a rectangle
-    (convex), so checking the waypoints also covers the straight lines between them.
+    Every reference waypoint must stay at least `margin` from the walls.
+    The rectangle is convex, so this also checks the line segments between
+    reference waypoints. The fixed floor cannot ratchet outward on replans.
+    References are offset points, not axle centers; the live center has a
+    separate hard margin check. This is not a physical collision guarantee.
 
     Returns (ok, worst, limit): the closest approach to a wall and the limit used (m).
     """
@@ -168,7 +176,7 @@ def path_stays_in_arena(xs, ys, width, height, margin,
         wall_distance(*odom_to_arena(x, y, start_x, start_y, start_yaw), width, height)
         for x, y in zip(xs, ys)
     ]
-    limit = min(margin, dists[0]) - tol
+    limit = margin - tol
     worst = min(dists)
     return worst >= limit, worst, limit
 
@@ -183,28 +191,34 @@ class ActuationNode(Node):
 
         # parameters
         self.declare_parameter("bot_name", "tyler")
-        self.declare_parameter("control_hz", 20.0)
-        self.declare_parameter("k1", 1.0)
-        self.declare_parameter("k2", 1.0)
-        self.declare_parameter("l", 0.08)              # point offset, meters
-        self.declare_parameter("v_max", 0.2)           
-        self.declare_parameter("w_max", 2.0)
-        self.declare_parameter("wheel_separation", 0.16)  # m between the wheels (Burger)
-        self.declare_parameter("wheel_max", 0.22)         # m/s per wheel (Burger hardware cap)
+        self.declare_parameter("control_hz", CONTROL_HZ)
+        self.declare_parameter("k1", K1)
+        self.declare_parameter("k2", K2)
+        self.declare_parameter("l", OFFSET)              # point offset, meters
+        self.declare_parameter("v_max", V_MAX)
+        self.declare_parameter("w_max", W_MAX)
+        self.declare_parameter("wheel_separation", WHEEL_SEPARATION)  # m between the wheels (Burger)
+        self.declare_parameter("wheel_max", WHEEL_MAX)         # m/s per wheel (Burger hardware cap)
         self.declare_parameter("plan_timeout", 0.5)    # s before a plan counts as stale
-        self.declare_parameter("turn_in_place_angle", 1.0)  # rad (~57 deg); goal further off
-        self.declare_parameter("k_turn", 2.0)               # -> rotate in place, omega = k*err
+        self.declare_parameter("turn_in_place_angle", TURN_ANGLE)  # rad (~57 deg); goal further off
+        self.declare_parameter("k_turn", K_TURN)               # -> rotate in place, omega = k*err
         self.declare_parameter("odom_frame", "odom")
         self.declare_parameter("base_frame", "base_footprint")
         # arena guard: stop if the plan leaves the arena. Keep these identical to
         # sense_opponent.py and the planner (the start pose places odom in the arena).
-        self.declare_parameter("arena_guard", False) # THIS SHIT SUCKS KEEP IT FALSE
-        self.declare_parameter("arena_width", 1.5)      # m
-        self.declare_parameter("arena_height", 2.0)     # m
-        self.declare_parameter("arena_margin", 0.0)    # m; plan must stay this far from every wall
-        self.declare_parameter("robot_start_x", 0.0)
-        self.declare_parameter("robot_start_y", 0.0)
-        self.declare_parameter("robot_start_yaw", 0.0)
+        self.declare_parameter("arena_guard", True)
+        self.declare_parameter("footprint_radius", FOOTPRINT_RADIUS)
+        self.declare_parameter("inner_wheel_min", INNER_WHEEL_MIN)
+        self.declare_parameter("hard_wall_margin", HARD_WALL_MARGIN)
+        self.declare_parameter("tf_timeout", TF_TIMEOUT)
+        self.declare_parameter("nominal_accel", NOMINAL_ACCEL)
+        self.declare_parameter("braking_latency", BRAKING_LATENCY)
+        self.declare_parameter("arena_width", ARENA_WIDTH)      # m
+        self.declare_parameter("arena_height", ARENA_LENGTH)     # m
+        self.declare_parameter("arena_margin", HARD_WALL_MARGIN - OFFSET)    # m; plan must stay this far from every wall
+        self.declare_parameter("robot_start_x", START_X)
+        self.declare_parameter("robot_start_y", START_Y)
+        self.declare_parameter("robot_start_yaw", START_YAW)
 
         g = self.get_parameter
         self.bot = g("bot_name").value
@@ -222,12 +236,34 @@ class ActuationNode(Node):
         self.odom_frame = g("odom_frame").value
         self.base_frame = g("base_frame").value
         self.arena_guard = g("arena_guard").value
+        self.footprint_radius = g("footprint_radius").value
+        self.inner_wheel_min = g("inner_wheel_min").value
         self.arena_width = g("arena_width").value
         self.arena_height = g("arena_height").value
         self.arena_margin = g("arena_margin").value
         self.start_x = g("robot_start_x").value
         self.start_y = g("robot_start_y").value
         self.start_yaw = g("robot_start_yaw").value
+        self.hard_wall_margin = g("hard_wall_margin").value
+        self.tf_timeout = g("tf_timeout").value
+        self.nominal_accel = g("nominal_accel").value
+        self.braking_latency = g("braking_latency").value
+        positive = (self.control_hz, self.k1, self.k2, self.offset, self.v_max,
+                    self.w_max, self.half_sep, self.wheel_max, self.plan_timeout,
+                    self.turn_in_place_angle, self.k_turn, self.tf_timeout,
+                    self.arena_width, self.arena_height, self.hard_wall_margin,
+                    self.nominal_accel, self.braking_latency)
+        if not all(math.isfinite(v) and v > 0.0 for v in positive):
+            raise ValueError('invalid actuator parameters')
+        if not all(math.isfinite(v) for v in (self.start_x,self.start_y,self.start_yaw,self.arena_margin)):
+            raise ValueError('invalid arena calibration')
+        if not (0.0 <= self.arena_margin <= self.hard_wall_margin < min(self.arena_width,self.arena_height)/2):
+            raise ValueError('invalid arena margins')
+        if self.wheel_max > .22 or self.v_max > .22 or self.w_max > 2.84:
+            raise ValueError("configured limits exceed Burger design envelope")
+        if not 0.0 <= self.inner_wheel_min < self.wheel_max/2 or not self.offset < self.footprint_radius <= self.hard_wall_margin:
+            raise ValueError("invalid footprint or inner wheel limit")
+        self.gain = np.diag([self.k1, self.k2])
 
         # must match game_node's latched QoS or a late start never sees role/state
         latched = QoSProfile(depth=1)
@@ -241,6 +277,7 @@ class ActuationNode(Node):
         self.create_subscription(String, f"{self.bot}/role", self.on_role, latched)
         self.create_subscription(String, "game/state", self.on_state, latched)
         self.create_subscription(Path, f"{self.bot}/plan", self.on_plan, 10)
+        self.create_subscription(Odometry,"odom",self.on_odom,qos_profile_sensor_data)
         # TF
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
@@ -250,6 +287,8 @@ class ActuationNode(Node):
         self.state = "IDLE"
         self.plan = None
         self.plan_rx_time = None
+        self.measured_twist = None
+        self.odom_rx_time = None
         self.create_timer(1.0 / float(self.control_hz), self.tick)
         self.get_logger().info(f"actuation_node up for {self.bot}.")
 
@@ -282,10 +321,23 @@ class ActuationNode(Node):
             throttle_duration_sec=0.5
         )
 
+    def on_odom(self,msg):
+        v,w = msg.twist.twist.linear.x,msg.twist.twist.angular.z
+        now = self.get_clock().now()
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds
+        if (msg.header.frame_id != self.odom_frame or not all(map(math.isfinite,(v,w)))
+                or not -0.10 <= (now.nanoseconds-stamp)*1e-9 <= self.tf_timeout):
+            self.measured_twist = None
+            return
+        self.measured_twist = (float(v),float(w))
+        self.odom_rx_time = now
+
     # checks
     def should_move(self):
         """True only if PLAYING (pursuer/evader), or HOLD and we are the evader."""
-        return can_move(self.state, self.role)
+        return (can_move(self.state, self.role)
+                and self.count_publishers('game/state') > 0
+                and self.count_publishers(f'{self.bot}/role') > 0)
 
     def plan_is_fresh(self):
         """True if a plan exists and arrived within plan_timeout seconds."""
@@ -297,7 +349,9 @@ class ActuationNode(Node):
                 f"plan is stale ({age:.2f} s old); stopping.", throttle_duration_sec=2.0
             )
             return False
-        return True
+        stamp = Time.from_msg(self.plan.header.stamp).nanoseconds
+        stamp_age = (self.get_clock().now().nanoseconds - stamp) * 1e-9
+        return -0.10 <= stamp_age <= self.plan_timeout
 
     def get_pose(self):
         """
@@ -314,8 +368,14 @@ class ActuationNode(Node):
             )
             return None
 
+        age = (self.get_clock().now().nanoseconds - Time.from_msg(tf.header.stamp).nanoseconds)*1e-9
         t = tf.transform.translation
         q = tf.transform.rotation
+        if (not -0.10 <= age <= self.tf_timeout
+                or not all(map(math.isfinite, (t.x,t.y,q.x,q.y,q.z,q.w)))
+                or q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w < 1e-8):
+            self.get_logger().warn('STOP: stale or invalid TF', throttle_duration_sec=0.5)
+            return None
         return t.x, t.y, yaw_from_quaternion(q.x, q.y, q.z, q.w)
 
     # output
@@ -379,19 +439,35 @@ class ActuationNode(Node):
         xs = [p.pose.position.x for p in self.plan.poses]
         ys = [p.pose.position.y for p in self.plan.poses]
 
-        # arena guard: last line of defence against a plan that leaves the arena,
-        # whatever planner produced it
+        if (not all(map(math.isfinite, xs+ys+times))
+                or any(p.header.frame_id != self.odom_frame for p in self.plan.poses)):
+            self.get_logger().warn('STOP: invalid waypoint', throttle_duration_sec=0.5)
+            self.stop()
+            return
+
+        # References are offset points, not the axle. Reject malformed
+        # references outside the grid, but never stop merely because an
+        # offset point approaches a wall while the axle can safely pivot.
         if self.arena_guard:
-            ok, worst, limit = path_stays_in_arena(
-                xs, ys, self.arena_width, self.arena_height, self.arena_margin,
-                self.start_x, self.start_y, self.start_yaw,
-            )
-            if not ok:
-                self.get_logger().warn(
-                    f"STOP: plan leaves the arena (comes within {worst * 100:.0f} cm "
-                    f"of a wall, limit {limit * 100:.0f} cm)",
-                    throttle_duration_sec=0.5,
-                )
+            if (self.measured_twist is None or self.odom_rx_time is None or
+                    not 0 <= (self.get_clock().now()-self.odom_rx_time).nanoseconds*1e-9 <= self.tf_timeout):
+                self.get_logger().warn('STOP: stale measured twist', throttle_duration_sec=0.5)
+                self.stop()
+                return
+            ax,ay = odom_to_arena(x,y,self.start_x,self.start_y,self.start_yaw)
+            if wall_distance(ax,ay,self.arena_width,self.arena_height) < self.footprint_radius-1e-9:
+                self.get_logger().warn('STOP: footprint outside grid; recalibrate', throttle_duration_sec=0.5)
+                self.stop()
+                return
+            mv,mw = self.measured_twist
+            if not wall_command_ok((ax,ay,theta+self.start_yaw),mv,mw,0.,self.nominal_accel,
+                    self.braking_latency,(self.arena_width,self.arena_height),self.footprint_radius):
+                self.get_logger().warn('STOP: measured motion risks footprint crossing',throttle_duration_sec=0.5)
+                self.stop()
+                return
+            if any(wall_distance(*odom_to_arena(px,py,self.start_x,self.start_y,self.start_yaw),
+                                 self.arena_width,self.arena_height)<-1e-9 for px,py in zip(xs,ys)):
+                self.get_logger().warn('STOP: reference outside arena', throttle_duration_sec=0.5)
                 self.stop()
                 return
 
@@ -399,35 +475,34 @@ class ActuationNode(Node):
         if timed:
             now = self.get_clock().now().nanoseconds * 1e-9
             xd, yd, xd_dot, yd_dot = sample_plan(times, xs, ys, now)
-        else:
-            # no usable timestamps: treat the last pose as a goal point, no feedforward
+        elif len(times) == 1 or all(t == times[0] for t in times):
+            # Preserve the geometric/Bezier pivot fallback with equal stamps.
             xd, yd, xd_dot, yd_dot = xs[-1], ys[-1], 0.0, 0.0
-
-        # 4. forward-only driving: goal far off to the side or behind -> turn in place,
-        #    otherwise the tracking law (never reversing; there is no rear sensing)
-        bearing, dist = heading_error(x, y, theta, xd, yd)
-
-        # Only turn in place when the goal is far enough away for its bearing to mean
-        # something. On top of the robot, the bearing is atan2(0, 0) - theta, so without
-        # this guard a robot sitting on its goal (a pursuer inside STANDOFF) would spin
-        # to face odom +x whenever its heading is beyond turn_in_place_angle.
-        if dist > 0.05 and abs(bearing) > self.turn_in_place_angle:
-            v = 0.0
-            omega = max(-self.w_max, min(self.w_max, self.k_turn * bearing))
         else:
-            v, omega = point_offset_control(
-                x, y, theta, xd, yd, xd_dot, yd_dot, self.k1, self.k2, self.offset
-            )
-            v = max(v, 0.0)
+            self.get_logger().warn('STOP: nonmonotonic waypoint timestamps', throttle_duration_sec=0.5)
+            self.stop()
+            return
 
+        # 4/5. Identical shared controller and wheel saturation used by V6 rollouts.
+        v, omega = map(float, tracking_command(
+            (x,y,theta), (xd,yd), (xd_dot,yd_dot), self.gain, self.offset,
+            self.v_max, self.w_max, self.half_sep, self.wheel_max,
+            self.turn_in_place_angle, self.k_turn, self.inner_wheel_min))
         if not all(map(math.isfinite, (v, omega))):
             self.stop()
             return
 
-        # 5. speed limits
-        v, omega = clamp_twist(
-            v, omega, self.v_max, self.w_max, self.half_sep, self.wheel_max
-        )
+        # Directional wall filter: slow outward translation, retain safe
+        # pivoting. Unlike an isotropic reserve this does not forbid inward
+        # movement just because the robot is already near a wall.
+        if self.arena_guard:
+            before = (v,omega)
+            v,omega = safe_wall_command((ax,ay,theta+self.start_yaw),v,omega,
+                         1.0/self.control_hz,self.nominal_accel,self.braking_latency,
+                         (self.arena_width,self.arena_height),self.hard_wall_margin,self.footprint_radius,
+                         self.half_sep,self.inner_wheel_min)
+            if abs(v-before[0])+abs(omega-before[1])>1e-6:
+                self.get_logger().warn('WALL LIMIT: reduced outward command',throttle_duration_sec=0.5)
 
         self.get_logger().info(
             f"CONTROL: v={v:.3f}, omega={omega:.3f} | "
@@ -436,7 +511,7 @@ class ActuationNode(Node):
             throttle_duration_sec=0.5
         )
 
-        # 6. send it
+        # 7. send it
         self.publish_cmd(v, omega)
 
 
