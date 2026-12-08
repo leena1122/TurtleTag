@@ -10,7 +10,7 @@ Interfaces
 ----------
 Subscribes:
   range_to_opponent (std_msgs/Float32)  distance between the two bots, meters
-  game/command      (std_msgs/String)   "start" | "stop"
+  game/command      (std_msgs/String)   "start" | "stop" | "reset"
 
 Publishes:
   game/state     (std_msgs/String)  current state (see State enum)
@@ -26,10 +26,16 @@ Calls (fire-and-forget, optional):
 """
 
 from enum import Enum
+import json
+import uuid
+from tag_game.common import yaw_from_quaternion
+import math
+from tag_game.motion_model import TAG_RADIUS
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, DurabilityPolicy
+from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+from nav_msgs.msg import Odometry
 from std_msgs.msg import String, Float32
 
 # TurtleBot3 buzzer service. Optional: if turtlebot3_msgs is not installed the game still
@@ -44,6 +50,8 @@ class State(Enum):
     IDLE = "IDLE"            # waiting for "start"
     HOLD = "HOLD"            # pursuer frozen, evader gets a head start, no tagging
     PLAYING = "PLAYING"      # pursuer chases, evader flees; tag checked here
+    SEPARATING = "SEPARATING"  # wait for fresh release distance before hold
+    RESETTING = "RESETTING"    # guarded return to recorded start pose
     TAG = "TAG"              # a tag just landed
     GAME_OVER = "GAME_OVER"  # stopped, or a win condition was met
     ERROR = "ERROR"          # a fault (e.g. lost sensing); "start" clears it
@@ -57,10 +65,17 @@ class GameNode(Node):
         self.declare_parameter("bot_a", "tyler")
         self.declare_parameter("bot_b", "tb2")
         self.declare_parameter("first_pursuer", "tyler")
-        self.declare_parameter("tag_radius", 0.40)         # meters
+        self.declare_parameter("tag_radius", TAG_RADIUS)         # meters
         self.declare_parameter("hold_sec", 6.0)            # head start after start / each tag
         self.declare_parameter("tick_hz", 20.0)            # state-machine rate
-        self.declare_parameter("range_timeout_sec", 10.0)   # watcher on sensing
+        self.declare_parameter("range_timeout_sec", 3.0)   # watcher on sensing
+        self.declare_parameter("tag_data_timeout", 0.75)
+        self.declare_parameter("separation_factor", 1.25)
+        self.declare_parameter("separation_confirm_sec", 0.25)
+        self.declare_parameter("separation_timeout", 30.0)
+        self.declare_parameter("spin_timeout", 18.0)
+        self.declare_parameter("reset_timeout", 90.0)
+        self.declare_parameter("autonomous_bot", "tyler")
         self.declare_parameter("tags_to_win", 0)           # 0 = endless
         # buzzer on tag. Check the values your robots support with:
         #   ros2 interface show turtlebot3_msgs/srv/Sound
@@ -81,6 +96,19 @@ class GameNode(Node):
         self.tick_hz = g("tick_hz").value
         self.range_timeout_sec = g("range_timeout_sec").value
         self.tags_to_win = g("tags_to_win").value
+        self.tag_data_timeout = g("tag_data_timeout").value
+        if not 0 < self.tag_data_timeout <= self.range_timeout_sec or not math.isfinite(self.tag_radius) or self.tag_radius <= 0:
+            raise ValueError("invalid tag/range timeout configuration")
+        self.separation_factor=g("separation_factor").value
+        self.separation_confirm_sec=g("separation_confirm_sec").value
+        self.separation_timeout=g("separation_timeout").value
+        self.spin_timeout=g("spin_timeout").value
+        self.reset_timeout=g("reset_timeout").value
+        self.autonomous_bot=g("autonomous_bot").value
+        if (self.autonomous_bot not in (self.bot_a,self.bot_b) or self.bot_a==self.bot_b
+            or not all(math.isfinite(a) and a>0 for a in (self.hold_sec,self.tick_hz,self.separation_confirm_sec,self.separation_timeout,self.spin_timeout,self.reset_timeout))
+            or not math.isfinite(self.separation_factor) or self.separation_factor<=1):
+            raise ValueError('invalid V7 game configuration')
         self.sound_enabled = g("sound_enabled").value
         self.sound_bots = list(g("sound_bots").value)
         self.sound_service = g("sound_service").value
@@ -104,6 +132,9 @@ class GameNode(Node):
         self.pub_role_b = self.create_publisher(String, f"{self.bot_b}/role", latched)
         self.pub_score = self.create_publisher(String, "game/score", latched)
         self.pub_tag = self.create_publisher(String, "game/tag_event", 10)
+        self.pub_action = self.create_publisher(String, f"{self.autonomous_bot}/maneuver", latched)
+        self.create_subscription(String, f"{self.autonomous_bot}/maneuver_result", self.on_result, 10)
+        self.create_subscription(Odometry, "odom", self.on_odom, qos_profile_sensor_data)
 
         # subscribers
         self.create_subscription(Float32, "range_to_opponent", self.on_range, 10)
@@ -143,6 +174,18 @@ class GameNode(Node):
         self.last_range_time = None
         self.pursuer = self.first_pursuer
         self.score = {self.bot_a: 0, self.bot_b: 0}
+        self.home_pose = None
+        self.latest_pose = None
+        self.pose_time = None
+        self.action_id = None
+        self.action_payload=None
+        self.action_started=False
+        self.tag_sounds=None
+        self.separation_since = None
+        self.post_tag = False
+        self.pending_winner = None
+        self.last_valid_range_time = None
+        self.pub_action.publish(String(data="{}"))
 
         self.publish_state()
         self.publish_roles()
@@ -182,7 +225,7 @@ class GameNode(Node):
         self.pub_state.publish(String(data=self.state.value))
 
     def publish_roles(self):
-        if self.state in (State.HOLD, State.PLAYING, State.TAG):
+        if self.state in (State.HOLD, State.PLAYING, State.TAG, State.SEPARATING):
             evader = self.the_other(self.pursuer)
             roles = {self.pursuer: "pursuer", evader: "evader"}
         else:
@@ -219,68 +262,164 @@ class GameNode(Node):
                  f"{self.bot_b}:{self.score[self.bot_b]}"
         ))
 
-    # callbacks 
-    def on_range(self, msg):
-        self.latest_range = msg.data
-        self.last_range_time = self.now()
+    # Special maneuvers are acknowledged by the actuator using unique IDs.
+    # The referee never writes cmd_vel and does not reset the hardware odom frame.
+    def cancel_action(self):
+        self.action_id=None
+        self.action_payload=None
+        self.action_started=False
+        self.tag_sounds=None
+        self.pub_action.publish(String(data="{}"))
 
-    def on_command(self, msg):
-        cmd = msg.data.strip().lower()
-        if cmd == "start":
-            if self.state in (State.IDLE, State.GAME_OVER, State.ERROR):
-                self.score = {self.bot_a: 0, self.bot_b: 0}
-                self.pursuer = self.first_pursuer
-                self.publish_score()
-                self.set_state(State.HOLD, "start")
-            else:
-                self.get_logger().warn(
-                    f"ignoring 'start': a game is already running ({self.state.value}). "
-                    f"Send 'stop' first."
-                )
-        elif cmd == "stop":
-            self.set_state(State.GAME_OVER, "stop command")
+    def begin_action(self,kind,state,pose=None):
+        self.action_id=uuid.uuid4().hex
+        self.action_started=False
+        payload={'id':self.action_id,'kind':kind}
+        if pose is not None: payload['pose']=list(pose)
+        self.action_payload=json.dumps(payload)
+        self.pub_action.publish(String(data=self.action_payload))
+        self.set_state(state,kind)
+
+    def on_odom(self,msg):
+        if msg.header.frame_id!='odom': return
+        p,q=msg.pose.pose.position,msg.pose.pose.orientation
+        age=self.now().nanoseconds*1e-9-(msg.header.stamp.sec+msg.header.stamp.nanosec*1e-9)
+        if not -0.10<=age<=0.30 or not all(map(math.isfinite,(p.x,p.y,q.x,q.y,q.z,q.w))) or q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w<1e-8:
+            self.latest_pose=None; return
+        self.latest_pose=(float(p.x),float(p.y),yaw_from_quaternion(q.x,q.y,q.z,q.w))
+        self.pose_time=self.now()
+
+    def fresh_pose(self):
+        return self.latest_pose is not None and self.pose_time is not None and 0<=(self.now()-self.pose_time).nanoseconds*1e-9<=0.30
+
+    def on_range(self,msg):
+        if not math.isfinite(msg.data) or msg.data<0:
+            self.latest_range=None
+            self.last_range_time=None
+            self.separation_since=None
+            return
+        self.latest_range=float(msg.data)
+        self.last_range_time=self.now()
+        self.last_valid_range_time=self.last_range_time
+
+    def fresh_range(self):
+        return self.latest_range is not None and self.last_range_time is not None and 0<=(self.now()-self.last_range_time).nanoseconds*1e-9<=self.tag_data_timeout
+
+    def fail(self,reason):
+        self.cancel_action()
+        self.set_state(State.ERROR,reason)
+
+    def on_result(self,msg):
+        try: result=json.loads(msg.data)
+        except (TypeError,ValueError): return
+        if not isinstance(result,dict) or not self.action_id or result.get('id')!=self.action_id: return
+        if self.state not in (State.TAG,State.RESETTING): return
+        if result.get('status')=='started':
+            if self.state==State.TAG and not self.action_started and self.tag_sounds is not None:
+                tagger,tagged=self.tag_sounds
+                self.play_sound(tagger,self.sound_tagger)
+                self.play_sound(tagged,self.sound_tagged)
+            self.action_started=True
+            return
+        if result.get('status')!='done':
+            self.fail('maneuver failed: '+str(result.get('reason','unknown'))); return
+        self.cancel_action()
+        if self.state==State.RESETTING:
+            self.score={self.bot_a:0,self.bot_b:0}
+            self.pursuer=self.first_pursuer
+            self.publish_score()
+            self.post_tag=False
+            self.set_state(State.IDLE,'return home complete; send start when ready')
+        elif self.pending_winner is not None:
+            self.set_state(State.GAME_OVER,f'{self.pending_winner} wins')
         else:
-            self.get_logger().warn(f"unknown command: '{cmd}' (use 'start' or 'stop')")
+            self.separation_since=None
+            self.latest_range=None
+            self.last_range_time=None
+            self.last_valid_range_time=None  # fresh post-spin measurements only
+            self.set_state(State.SEPARATING,'spin complete; new evader may move')
 
-    # the state machine 
+    def on_command(self,msg):
+        cmd=msg.data.strip().lower()
+        if cmd=='stop':
+            self.cancel_action()
+            self.set_state(State.GAME_OVER,'stop command')
+        elif cmd=='reset':
+            if self.state==State.RESETTING: return
+            if self.home_pose is None:
+                self.get_logger().warn('No saved game start pose; reset refused.'); return
+            if not self.fresh_pose():
+                self.fail('reset needs fresh odometry'); return
+            self.cancel_action()
+            self.begin_action('reset',State.RESETTING,self.home_pose)
+        elif cmd=='start':
+            if self.state not in (State.IDLE,State.GAME_OVER,State.ERROR):
+                self.get_logger().warn('Game already active; stop first.'); return
+            if not self.fresh_pose():
+                self.get_logger().warn('Start refused: no fresh odometry to save home.'); return
+            self.cancel_action()
+            if self.home_pose is None:
+                self.home_pose=tuple(self.latest_pose)
+                self.get_logger().info(f'Saved home pose (odom): {self.home_pose}')
+            else:
+                self.get_logger().info(f'Retaining original home pose (odom): {self.home_pose}')
+            self.score={self.bot_a:0,self.bot_b:0}
+            self.latest_range=None
+            self.last_range_time=None
+            self.last_valid_range_time=None
+            self.pursuer=self.first_pursuer
+            self.pending_winner=None
+            self.post_tag=False
+            self.separation_since=None
+            self.publish_score()
+            self.set_state(State.HOLD,'start')
+        else:
+            self.get_logger().warn(f"unknown command: '{cmd}' (start, stop, reset)")
+
     def tick(self):
-        if self.state == State.HOLD:
-            if self.elapsed() >= self.hold_sec:
-                self.set_state(State.PLAYING, "hold done")
-
-        elif self.state == State.PLAYING:
-            if self.last_range_time is not None:
-                stale = (self.now() - self.last_range_time).nanoseconds * 1e-9
-                if stale > self.range_timeout_sec:
-                    self.set_state(State.ERROR, "lost sensing (range went stale)")
-                    return
-            if self.latest_range is not None and self.latest_range < self.tag_radius:
-                self.do_tag()
-
-        elif self.state == State.TAG:
-            self.set_state(State.HOLD, "evader head start")
-
+        if self.state==State.TAG:
+            if self.action_payload: self.pub_action.publish(String(data=self.action_payload))
+            if self.elapsed()>self.spin_timeout: self.fail('tag spin timed out')
+            return
+        if self.state==State.RESETTING:
+            if self.action_payload: self.pub_action.publish(String(data=self.action_payload))
+            if self.elapsed()>self.reset_timeout: self.fail('return home timed out')
+            return
+        if self.state not in (State.HOLD,State.PLAYING,State.SEPARATING): return
+        stale=(self.now()-self.last_valid_range_time).nanoseconds*1e-9 if self.last_valid_range_time is not None else self.elapsed()
+        if stale<0 or stale>self.range_timeout_sec:
+            self.fail('lost sensing (range went stale)'); return
+        release=self.separation_factor*self.tag_radius
+        if self.state==State.SEPARATING:
+            if self.elapsed()>self.separation_timeout:
+                self.fail('evader did not reach release distance'); return
+            if not self.fresh_range() or self.latest_range<release:
+                self.separation_since=None; return
+            if self.separation_since is None: self.separation_since=self.now()
+            if (self.now()-self.separation_since).nanoseconds*1e-9>=self.separation_confirm_sec:
+                self.set_state(State.HOLD,f'release distance {release:.3f} m reached; head start begins')
+        elif self.state==State.HOLD:
+            # After a tag, hold time only counts while separation is maintained.
+            if self.post_tag and ((self.fresh_range() and self.latest_range<release) or stale>self.tag_data_timeout):
+                self.separation_since=None
+                self.set_state(State.SEPARATING,'release distance lost; restart separation'); return
+            if self.elapsed()>=self.hold_sec and self.fresh_range():
+                self.set_state(State.PLAYING,'hold done')
+        elif self.state==State.PLAYING and self.fresh_range() and self.latest_range<self.tag_radius:
+            self.do_tag()
 
     def do_tag(self):
-        tagger = self.pursuer
-        tagged = self.the_other(tagger)
-        self.score[tagger] += 1
-        self.get_logger().info(
-            f"TAG! {tagger} tagged {tagged} at {self.latest_range:.2f} m  "
-            f"[{self.bot_a}:{self.score[self.bot_a]} {self.bot_b}:{self.score[self.bot_b]}]"
-        )
-        self.pub_tag.publish(String(data=f"{tagger} tagged {tagged}"))
-        self.play_sound(tagger, self.sound_tagger)
-        self.play_sound(tagged, self.sound_tagged)
+        tagger=self.pursuer
+        tagged=self.the_other(tagger)
+        self.score[tagger]+=1
+        self.get_logger().info(f'TAG! {tagger} tagged {tagged} at {self.latest_range:.2f} m')
+        self.pub_tag.publish(String(data=f'{tagger} tagged {tagged}'))
         self.publish_score()
-        self.set_state(State.TAG, f"{tagger} tagged {tagged}")
-
-        if self.tags_to_win > 0 and self.score[tagger] >= self.tags_to_win:
-            self.set_state(State.GAME_OVER, f"{tagger} wins")
-            return
-
-        self.pursuer = tagged
-        self.publish_roles()
+        self.pursuer=tagged
+        self.post_tag=True
+        self.pending_winner=tagger if self.tags_to_win>0 and self.score[tagger]>=self.tags_to_win else None
+        self.tag_sounds=(tagger,tagged)
+        self.begin_action('spin',State.TAG)
 
 
 def main(args=None):
@@ -292,7 +431,8 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":
