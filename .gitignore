@@ -7,3 +7,12 @@ __pycache__/
 *.pyc
 
 CLAUDE.md
+# Physical test recordings
+v6_physical_*/
+v7_physical_*/
+recordings/
+*.db3
+*.mcap
+
+# Local Python environment
+.venv/

@@ -37,26 +37,23 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Float32
+from tag_game.motion_model import ARENA_WIDTH, ARENA_LENGTH, START_X, START_Y, START_YAW
 
 # --------------------------------------------------------------------------- #
 # Global configuration
 # --------------------------------------------------------------------------- #
 
 # Arena size (meters). Arena spans x in [0, ARENA_WIDTH], y in [0, ARENA_HEIGHT].
-ARENA_WIDTH = 2.0     # TEST: 2x2 m arena centred on the robot (was 4.0, then 1.0)
-ARENA_LENGTH = 2.0    # TEST: (was 4.0, then 1.0)
+
 
 # Where this TurtleBot is placed relative to the arena boundaries (arena frame),
 # i.e. its pose at the moment its odometry reads (0, 0, 0).
-ROBOT_START_X = 1.0      # meters from the x = 0 boundary  (TEST: was 0.5, then 0.15)
-ROBOT_START_Y = 1.0      # meters from the y = 0 boundary  (TEST: was 0.5, then 0.15)
-# ^ must match ROBOT_START_X/Y in path_planning_node.py (or its robot_start_x/y params)
-ROBOT_START_YAW = 0.0    # radians, heading relative to the arena +x axis
+ROBOT_START_X, ROBOT_START_Y, ROBOT_START_YAW = START_X, START_Y, START_YAW
 
 # Each arena boundary is pulled inward by this much before filtering. Without
 # it, the lidar returns from the arena walls themselves sit right on the
 # boundary and would be kept (or flicker in and out) because of noise/drift.
-WALL_MARGIN = 0.10
+WALL_MARGIN = 0.0
 
 # Topics
 SCAN_TOPIC = 'scan'
@@ -69,6 +66,22 @@ ARENA_FRAME_ID = 'arena'
 class OpponentDetector(Node):
     def __init__(self):
         super().__init__('opponent_detector')
+        for name,value in (('arena_width',ARENA_WIDTH),('arena_length',ARENA_LENGTH),
+                           ('robot_start_x',ROBOT_START_X),('robot_start_y',ROBOT_START_Y),
+                           ('robot_start_yaw',ROBOT_START_YAW),('wall_margin',WALL_MARGIN)):
+            self.declare_parameter(name,value)
+        g = self.get_parameter
+        self.width = g('arena_width').value
+        self.length = g('arena_length').value
+        self.start_x = g('robot_start_x').value
+        self.start_y = g('robot_start_y').value
+        self.start_yaw = g('robot_start_yaw').value
+        self.wall_margin = g('wall_margin').value
+        if (not all(map(math.isfinite,(self.width,self.length,self.start_x,self.start_y,self.start_yaw,self.wall_margin)))
+                or not 0.0 <= self.wall_margin < min(self.width,self.length)/2
+                or not 0.0 <= self.start_x <= self.width
+                or not 0.0 <= self.start_y <= self.length):
+            raise ValueError('invalid sensing arena configuration')
 
         # Init _pose
         self._pose = None
@@ -91,10 +104,10 @@ class OpponentDetector(Node):
             2.0 * (q.w * q.z + q.x * q.y),
             1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
-        c, s = math.cos(ROBOT_START_YAW), math.sin(ROBOT_START_YAW)
-        x = ROBOT_START_X + c * p.x - s * p.y
-        y = ROBOT_START_Y + s * p.x + c * p.y
-        self._pose = (x, y, ROBOT_START_YAW + yaw_odom)
+        c, s = math.cos(self.start_yaw), math.sin(self.start_yaw)
+        x = self.start_x + c * p.x - s * p.y
+        y = self.start_y + s * p.x + c * p.y
+        self._pose = (x, y, self.start_yaw + yaw_odom)
         self._pose_rx_time = self.get_clock().now()
 
     # ------------------------------------------------------------------ #
@@ -129,8 +142,8 @@ class OpponentDetector(Node):
         ys = robot_y + ranges * np.sin(world_angles)
 
         # Keep only points inside the boundaries
-        inside = ((xs >= WALL_MARGIN) & (xs <= ARENA_WIDTH - WALL_MARGIN)
-                  & (ys >= WALL_MARGIN) & (ys <= ARENA_LENGTH - WALL_MARGIN))
+        inside = ((xs >= self.wall_margin) & (xs <= self.width - self.wall_margin)
+                  & (ys >= self.wall_margin) & (ys <= self.length - self.wall_margin))
         xs = xs[inside]
         ys = ys[inside]
 

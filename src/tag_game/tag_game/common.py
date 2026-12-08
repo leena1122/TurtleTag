@@ -17,7 +17,7 @@ def can_move(state, role):
     """
     if state == "PLAYING":
         return role in ("pursuer", "evader")
-    return state == "HOLD" and role == "evader"
+    return state in ("HOLD", "SEPARATING") and role == "evader"
 
 
 def yaw_from_quaternion(x, y, z, w):
