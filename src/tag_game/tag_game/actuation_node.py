@@ -85,7 +85,7 @@ def point_offset_control(x, y, theta, xd, yd, xd_dot, yd_dot, k1, k2, offset):
     return v, omega
 
 
-def clamp_twist(v, omega, v_max, w_max, half_sep=None, wheel_max=None):
+def clamp_twist(self, v, omega, v_max, w_max, half_sep=None, wheel_max=None):
     """
     Scale v and omega down by the SAME factor (so the arc's curvature is kept) until
     |v| <= v_max, |omega| <= w_max and, if half_sep and wheel_max are given, the
@@ -97,6 +97,11 @@ def clamp_twist(v, omega, v_max, w_max, half_sep=None, wheel_max=None):
     Returns (v, omega).
     """
     scale = 1.0
+    if self.role == 'evader':
+        v_max = 0.22
+    if self.role == 'persuer':
+        v_max = 0.17
+
     if abs(v) > v_max:
         scale = min(scale, v_max / abs(v))
     if abs(omega) > w_max:
