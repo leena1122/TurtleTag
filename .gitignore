@@ -6,7 +6,6 @@ bianbian/
 __pycache__/
 *.pyc
 
-CLAUDE.md
 # Physical test recordings
 v6_physical_*/
 v7_physical_*/

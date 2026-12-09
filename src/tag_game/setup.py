@@ -32,7 +32,9 @@ setup(
             'mock_range = tag_game.mock_range_publisher:main',
             'actuation_node = tag_game.actuation_node:main',
             'path_planning_node = tag_game.path_planning_node:main',
-            'sense_opponent = tag_game.sense_opponent:main'
+            'sense_opponent = tag_game.sense_opponent:main',
+            'sense_camera = tag_game.sense_camera:main',
+            'human_teleop = tag_game.human_teleop:main'
         ],
     },
 )
