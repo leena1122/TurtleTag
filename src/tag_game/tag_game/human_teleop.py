@@ -125,9 +125,9 @@ class HoldTeleop(Node):
     def __init__(self):
         super().__init__('human_teleop')
         p = self.declare_parameter
-        self.normal = (min(p('linear_speed', 0.22).value, MAX_LIN_VEL),
+        self.normal = (min(p('linear_speed', 0.2).value, MAX_LIN_VEL),
                        min(p('angular_speed', 1.5).value, MAX_ANG_VEL))
-        self.pursuer = (min(p('pursuer_linear_speed', 0.17).value, MAX_LIN_VEL),
+        self.pursuer = (min(p('pursuer_linear_speed', 0.16).value, MAX_LIN_VEL),
                         min(p('pursuer_angular_speed', 1.0).value, MAX_ANG_VEL))
         # these have to be longer than the keyboard's repeat delay/rate or it stutters
         self.first_press_timeout = p('first_press_timeout', 0.7).value

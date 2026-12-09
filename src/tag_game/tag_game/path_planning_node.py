@@ -84,7 +84,9 @@ PLANNING_RATE = 10.0    # Hz
 SENSOR_TIMEOUT = 10.0    # seconds since opponent message reception (lidar ~5 Hz)
 
 ## Lab 8 constraints
-V_CRUISE = 0.22          # m/s. Keep equal to actuation_node's v_max (override: cruise_speed)
+V_CRUISE = 0.20          # global cap; match actuation_node v_max
+PURSUER_SPEED = 0.16    # m/s, role-specific cap
+EVADER_SPEED = 0.22     # m/s, role-specific cap (still bounded by global cap)
 V_MIN = 0.04            # floor, or a polyline corner stops the clock dead
 A_MAX = 5.0
 MAX_ANGULAR = 2.0
@@ -98,7 +100,7 @@ PIVOT_ANGLE = 1.3       # rad. Keep >= actuation's turn_in_place_angle (1.0) + 0
                         # Bezier takes over before actuation stops pivoting (no speed glitch).
 MIN_TRAJ_LENGTH = 0.01  # m; axle goal closer than this -> hold
 HALF_SEPARATION = 0.08  # m, half the distance between the wheels (Burger)
-WHEEL_SPEED_LIMIT = V_CRUISE  # m/s per wheel (hardware cap is about 0.22)
+WHEEL_SPEED_LIMIT = 0.22     # independent per-wheel limit; match actuator wheel_max
 
 
 def wrap_angle(angle):
@@ -309,7 +311,8 @@ def waypoints_from_vertices(vertices, spacing=WAYPOINT_SPACING):
 
 
 def time_parameterise(waypoints, v0=0.0, v_cruise=V_CRUISE, a_max=A_MAX,
-                      w_max=MAX_ANGULAR, v_min=V_MIN):
+                      w_max=MAX_ANGULAR, v_min=V_MIN,
+                      half_sep=HALF_SEPARATION, wheel_max=WHEEL_SPEED_LIMIT):
     """[(x, y, theta)] -> [(t, x, y, theta, v)] at a feasible speed profile.
 
     v0 is the speed to start at: the speed the previous plan prescribed for
@@ -336,7 +339,7 @@ def time_parameterise(waypoints, v0=0.0, v_cruise=V_CRUISE, a_max=A_MAX,
     # stop the clock outright.
     k = np.maximum(kappa, 1e-9)
     v_lim = np.where(kappa > 1e-9,
-                     np.minimum(w_max / k, WHEEL_SPEED_LIMIT / (1.0 + k * HALF_SEPARATION)),
+                     np.minimum(w_max / k, wheel_max / (1.0 + k * half_sep)),
                      v_cruise)
     v_lim = np.clip(v_lim, min(v_min, v_cruise), v_cruise)
 
@@ -459,6 +462,11 @@ class PathPlanningNode(Node):
         self.declare_parameter('robot_start_y', ROBOT_START_Y)
         self.declare_parameter('robot_start_yaw', ROBOT_START_YAW)
         self.declare_parameter('cruise_speed', V_CRUISE)
+        self.declare_parameter('pursuer_speed', PURSUER_SPEED)
+        self.declare_parameter('evader_speed', EVADER_SPEED)
+        self.declare_parameter('w_max', MAX_ANGULAR)
+        self.declare_parameter('wheel_separation', 2.0 * HALF_SEPARATION)
+        self.declare_parameter('wheel_max', WHEEL_SPEED_LIMIT)
         self.declare_parameter('controlled_point_offset', CONTROLLED_POINT_OFFSET)
         self.declare_parameter('arena_clip', True)
         self.declare_parameter('arena_width', ARENA_WIDTH)
@@ -475,6 +483,15 @@ class PathPlanningNode(Node):
         self.start_y = self.get_parameter('robot_start_y').value
         self.start_yaw = self.get_parameter('robot_start_yaw').value
         self.cruise_speed = self.get_parameter('cruise_speed').value
+        self.pursuer_speed = self.get_parameter('pursuer_speed').value
+        self.evader_speed = self.get_parameter('evader_speed').value
+        self.w_max = self.get_parameter('w_max').value
+        self.half_sep = self.get_parameter('wheel_separation').value / 2.0
+        self.wheel_max = self.get_parameter('wheel_max').value
+        if not all(math.isfinite(x) and x > 0.0 for x in (
+                self.cruise_speed, self.pursuer_speed, self.evader_speed,
+                self.w_max, self.half_sep, self.wheel_max)):
+            raise ValueError('Speed and wheel parameters must be finite and positive')
         self.offset = self.get_parameter('controlled_point_offset').value
         self.arena_clip = self.get_parameter('arena_clip').value
         self.arena_width = self.get_parameter('arena_width').value
@@ -542,7 +559,13 @@ class PathPlanningNode(Node):
         self.game_state = msg.data
 
     def role_callback(self, msg):
+        if msg.data != self.role:
+            self.reset_reference()
         self.role = msg.data
+
+    def role_speed(self):
+        cap = self.pursuer_speed if self.role == "pursuer" else self.evader_speed
+        return min(self.cruise_speed, cap, self.wheel_max)
 
     def create_waypoint(self, x, y, yaw, stamp):
         # Every waypoint owns its header. ROS 2 Python messages store the object
@@ -688,11 +711,14 @@ class PathPlanningNode(Node):
             self.publish_pivot(path, now, robot_pose, goal)
             return
 
+        speed = self.role_speed()
         timed = time_parameterise(
             waypoints,
-            v0=self.reference_speed(now),
-            v_cruise=self.cruise_speed,
-            w_max=MAX_ANGULAR,
+            v0=min(self.reference_speed(now), speed),
+            v_cruise=speed,
+            w_max=self.w_max,
+            half_sep=self.half_sep,
+            wheel_max=self.wheel_max,
         )
         ts, xs, ys, thetas, vs = zip(*timed)
 

@@ -85,7 +85,7 @@ def point_offset_control(x, y, theta, xd, yd, xd_dot, yd_dot, k1, k2, offset):
     return v, omega
 
 
-def clamp_twist(self, v, omega, v_max, w_max, half_sep=None, wheel_max=None):
+def clamp_twist(v, omega, v_max, w_max, half_sep=None, wheel_max=None):
     """
     Scale v and omega down by the SAME factor (so the arc's curvature is kept) until
     |v| <= v_max, |omega| <= w_max and, if half_sep and wheel_max are given, the
@@ -97,10 +97,6 @@ def clamp_twist(self, v, omega, v_max, w_max, half_sep=None, wheel_max=None):
     Returns (v, omega).
     """
     scale = 1.0
-    if self.role == 'evader':
-        v_max = 0.22
-    if self.role == 'persuer':
-        v_max = 0.17
 
     if abs(v) > v_max:
         scale = min(scale, v_max / abs(v))
@@ -192,7 +188,9 @@ class ActuationNode(Node):
         self.declare_parameter("k1", 1.0)
         self.declare_parameter("k2", 1.0)
         self.declare_parameter("l", 0.08)              # point offset, meters
-        self.declare_parameter("v_max", 0.2)           
+        self.declare_parameter("v_max", 0.20)  # global cap
+        self.declare_parameter("pursuer_speed", 0.16)
+        self.declare_parameter("evader_speed", 0.22)
         self.declare_parameter("w_max", 2.0)
         self.declare_parameter("wheel_separation", 0.16)  # m between the wheels (Burger)
         self.declare_parameter("wheel_max", 0.22)         # m/s per wheel (Burger hardware cap)
@@ -218,9 +216,15 @@ class ActuationNode(Node):
         self.k2 = g("k2").value
         self.offset = g("l").value
         self.v_max = g("v_max").value
+        self.pursuer_speed = g("pursuer_speed").value
+        self.evader_speed = g("evader_speed").value
         self.w_max = g("w_max").value
         self.half_sep = g("wheel_separation").value / 2.0
         self.wheel_max = g("wheel_max").value
+        if not all(math.isfinite(x) and x > 0.0 for x in (
+                self.v_max, self.pursuer_speed, self.evader_speed,
+                self.w_max, self.half_sep, self.wheel_max)):
+            raise ValueError("Speed and wheel parameters must be finite and positive")
         self.plan_timeout = g("plan_timeout").value
         self.turn_in_place_angle = g("turn_in_place_angle").value
         self.k_turn = g("k_turn").value
@@ -333,9 +337,14 @@ class ActuationNode(Node):
     def stop(self):
         self.publish_cmd(0.0, 0.0)
 
+    def role_speed(self):
+        cap = self.pursuer_speed if self.role == "pursuer" else self.evader_speed
+        return min(self.v_max, cap, self.wheel_max)
+
     # control loop
     def tick(self):
         # 1. game gate + fresh plan
+
         if not self.should_move():
             self.get_logger().warn(
                 f"STOP: state={self.state}, role={self.role}",
@@ -431,7 +440,7 @@ class ActuationNode(Node):
 
         # 5. speed limits
         v, omega = clamp_twist(
-            v, omega, self.v_max, self.w_max, self.half_sep, self.wheel_max
+            v, omega, self.role_speed(), self.w_max, self.half_sep, self.wheel_max
         )
 
         self.get_logger().info(
