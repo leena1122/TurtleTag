@@ -58,7 +58,7 @@ class GameNode(Node):
         self.declare_parameter("bot_a", "tyler")
         self.declare_parameter("bot_b", "tb2")
         self.declare_parameter("first_pursuer", "tyler")
-        self.declare_parameter("tag_radius", 0.40)         # meters
+        self.declare_parameter("tag_radius", 0.3)         # meters
         self.declare_parameter("hold_sec", 6.0)            # head start after start / each tag
         self.declare_parameter("tag_hold_sec", 1.0)        # evader head start after each tag
         self.declare_parameter("separation_factor", 1.25)  # after a tag, wait until range >= this * tag_radius

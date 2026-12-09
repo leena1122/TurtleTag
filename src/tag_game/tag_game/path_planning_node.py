@@ -27,6 +27,15 @@ Clip      Whatever the goal, every path is cut where it would come within
           the last point inside; for the timed Bezier path the speed profile (v = 0 at
           the end) brings the robot to rest there. Set arena_clip:=false to disable.
 
+Evade     The evader does not flee straight away from the opponent (that runs it into a
+          wall). safe_region_goal() looks at a grid of cells inside the arena, keeps the
+          ones the robot can reach before the opponent (closer to the robot than to the
+          opponent), picks the one farthest from the opponent and heads for it: the goal
+          is PATH_LENGTH toward that cell, or the cell itself when it is nearer. Cells
+          near a corner are scored as if they were up to CORNER_WEIGHT closer to the
+          opponent, so the robot only takes a corner when nothing else comes close.
+          Set safe_region:=false to flee in a straight line as before.
+
 Missing, invalid or stale inputs result in an empty path. No collision checks.
 
 Split of work: this node decides WHERE (game gate, goal, standoff) and WHEN
@@ -58,10 +67,16 @@ ROBOT_START_YAW = 0.0
 # Game arena, in the arena frame (origin at a corner, x along the width, y along the
 # height). Keep identical to actuation_node's arena_width/arena_height and
 # sense_opponent.py (override: arena_width, arena_height).
-ARENA_WIDTH = 1.5       # m
-ARENA_HEIGHT = 2.0      # m
-PATH_WALL_MARGIN = 0.12 # m; paths are cut where they come closer than this to a wall
+ARENA_WIDTH = 2.0       # m
+ARENA_HEIGHT = 1.5      # m
+PATH_WALL_MARGIN = 0.03 # m; paths are cut where they come closer than this to a wall
                         # (robot radius ~9 cm + a little).
+
+GOAL_WALL_CLEARANCE = 0.04  # m; the evader only heads for cells at least this far inside
+                        # every wall (keep above PATH_WALL_MARGIN; bigger = safer but slower to flee)
+SAFE_CELL_SPACING = 0.05    # m; resolution of the safe-region search grid
+CORNER_WEIGHT = 0.8     # m; penalty for a cell sitting IN a corner (0 turns the weighting off)
+CORNER_RADIUS = 0.6     # m; the penalty fades out linearly to 0 this far from a corner
 
 PATH_LENGTH = 0.5       # meters
 STANDOFF = 0.1          # meters; pursuer aims this far short of the opponent
@@ -69,7 +84,9 @@ PLANNING_RATE = 10.0    # Hz
 SENSOR_TIMEOUT = 10.0    # seconds since opponent message reception (lidar ~5 Hz)
 
 ## Lab 8 constraints
-V_CRUISE = 0.22          # m/s. Keep equal to actuation_node's v_max (override: cruise_speed)
+V_CRUISE = 0.20          # global cap; match actuation_node v_max
+PURSUER_SPEED = 0.16    # m/s, role-specific cap
+EVADER_SPEED = 0.22     # m/s, role-specific cap (still bounded by global cap)
 V_MIN = 0.04            # floor, or a polyline corner stops the clock dead
 A_MAX = 5.0
 MAX_ANGULAR = 2.0
@@ -83,7 +100,7 @@ PIVOT_ANGLE = 1.3       # rad. Keep >= actuation's turn_in_place_angle (1.0) + 0
                         # Bezier takes over before actuation stops pivoting (no speed glitch).
 MIN_TRAJ_LENGTH = 0.01  # m; axle goal closer than this -> hold
 HALF_SEPARATION = 0.08  # m, half the distance between the wheels (Burger)
-WHEEL_SPEED_LIMIT = V_CRUISE  # m/s per wheel (hardware cap is about 0.22)
+WHEEL_SPEED_LIMIT = 0.22     # independent per-wheel limit; match actuator wheel_max
 
 
 def wrap_angle(angle):
@@ -136,8 +153,68 @@ def clip_path_to_arena(waypoints, offset, width, height, start_x, start_y, start
     return waypoints, False
 
 
-def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role):
-    """Return (goal_x, goal_y, goal_yaw), or None if no direction exists."""
+def safe_region_goal(robot, opponent, width, height, clearance,
+                     max_length=PATH_LENGTH, spacing=SAFE_CELL_SPACING,
+                     corner_weight=CORNER_WEIGHT, corner_radius=CORNER_RADIUS):
+    """Goal for the evader: toward the safest cell it can reach before the opponent.
+
+    robot, opponent: (x, y) in ARENA coordinates. The search grid covers the arena shrunk
+    by `clearance` on every side. A cell is SAFE when the robot is closer to it than the
+    opponent is (the robot gets there first); among the safe cells the one with the best
+    score wins, where score = distance from the opponent - corner penalty. The penalty is
+    `corner_weight` metres right in a corner of the arena and fades linearly to 0 at
+    `corner_radius` from it, so a corner cell must be that much farther from the opponent
+    than any other safe cell to be chosen. The goal is `max_length` from the robot toward
+    that cell, or the cell itself when it is nearer.
+
+    Returns (goal_x, goal_y) in arena coordinates (the robot's own position when it is
+    already on the best cell), or None when no cell is safe or the arena is smaller than
+    the clearance allows.
+    """
+    span_x = width - 2.0 * clearance
+    span_y = height - 2.0 * clearance
+    if span_x < 0.0 or span_y < 0.0:
+        return None
+    nx = max(int(round(span_x / spacing)), 1)
+    ny = max(int(round(span_y / spacing)), 1)
+
+    rx, ry = robot
+    ox, oy = opponent
+    best = None
+    best_score = 0.0
+    for i in range(nx + 1):
+        cx = clearance + span_x * i / nx
+        for j in range(ny + 1):
+            cy = clearance + span_y * j / ny
+            to_robot = math.hypot(cx - rx, cy - ry)
+            to_opponent = math.hypot(cx - ox, cy - oy)
+            if to_robot >= to_opponent:
+                continue                          # the opponent gets there first
+            score = to_opponent
+            if corner_weight > 0.0 and corner_radius > 0.0:
+                from_corner = math.hypot(min(cx, width - cx), min(cy, height - cy))
+                score -= corner_weight * max(0.0, 1.0 - from_corner / corner_radius)
+            if best is None or score > best_score:
+                best_score = score
+                best = (cx, cy)
+    if best is None:
+        return None
+
+    dx, dy = best[0] - rx, best[1] - ry
+    distance = math.hypot(dx, dy)
+    if distance < 1e-6:
+        return rx, ry
+    length = min(max_length, distance)
+    return rx + length * dx / distance, ry + length * dy / distance
+
+
+def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role, arena=None):
+    """Return (goal_x, goal_y, goal_yaw), or None if no direction exists.
+
+    arena = (width, height, clearance, start_x, start_y, start_yaw, corner_weight,
+    corner_radius) makes the EVADER head for the safest reachable cell (safe_region_goal) instead of straight away from the
+    opponent; None (or no safe cell) keeps the straight-away goal.
+    """
     dx = opponent_x - robot_x
     dy = opponent_y - robot_y
     distance = math.hypot(dx, dy)
@@ -150,6 +227,22 @@ def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role):
     elif role == 'evader':
         dx, dy = -dx, -dy
         length = PATH_LENGTH
+        if arena is not None:
+            (width, height, clearance, start_x, start_y, start_yaw,
+             corner_weight, corner_radius) = arena
+            robot = odom_to_arena(robot_x, robot_y, start_x, start_y, start_yaw)
+            opponent = odom_to_arena(opponent_x, opponent_y, start_x, start_y, start_yaw)
+            target = safe_region_goal(robot, opponent, width, height, clearance,
+                                      corner_weight=corner_weight,
+                                      corner_radius=corner_radius)
+            if target is not None:
+                goal_x, goal_y = arena_to_odom(target[0], target[1],
+                                               start_x, start_y, start_yaw)
+                step = math.hypot(goal_x - robot_x, goal_y - robot_y)
+                # already on the best cell: hold, keeping the straight-away direction
+                goal_yaw = (math.atan2(goal_y - robot_y, goal_x - robot_x)
+                            if step > 1e-6 else math.atan2(dy, dx))
+                return goal_x, goal_y, goal_yaw
     else:
         return None
 
@@ -218,7 +311,8 @@ def waypoints_from_vertices(vertices, spacing=WAYPOINT_SPACING):
 
 
 def time_parameterise(waypoints, v0=0.0, v_cruise=V_CRUISE, a_max=A_MAX,
-                      w_max=MAX_ANGULAR, v_min=V_MIN):
+                      w_max=MAX_ANGULAR, v_min=V_MIN,
+                      half_sep=HALF_SEPARATION, wheel_max=WHEEL_SPEED_LIMIT):
     """[(x, y, theta)] -> [(t, x, y, theta, v)] at a feasible speed profile.
 
     v0 is the speed to start at: the speed the previous plan prescribed for
@@ -245,7 +339,7 @@ def time_parameterise(waypoints, v0=0.0, v_cruise=V_CRUISE, a_max=A_MAX,
     # stop the clock outright.
     k = np.maximum(kappa, 1e-9)
     v_lim = np.where(kappa > 1e-9,
-                     np.minimum(w_max / k, WHEEL_SPEED_LIMIT / (1.0 + k * HALF_SEPARATION)),
+                     np.minimum(w_max / k, wheel_max / (1.0 + k * half_sep)),
                      v_cruise)
     v_lim = np.clip(v_lim, min(v_min, v_cruise), v_cruise)
 
@@ -368,11 +462,20 @@ class PathPlanningNode(Node):
         self.declare_parameter('robot_start_y', ROBOT_START_Y)
         self.declare_parameter('robot_start_yaw', ROBOT_START_YAW)
         self.declare_parameter('cruise_speed', V_CRUISE)
+        self.declare_parameter('pursuer_speed', PURSUER_SPEED)
+        self.declare_parameter('evader_speed', EVADER_SPEED)
+        self.declare_parameter('w_max', MAX_ANGULAR)
+        self.declare_parameter('wheel_separation', 2.0 * HALF_SEPARATION)
+        self.declare_parameter('wheel_max', WHEEL_SPEED_LIMIT)
         self.declare_parameter('controlled_point_offset', CONTROLLED_POINT_OFFSET)
         self.declare_parameter('arena_clip', True)
         self.declare_parameter('arena_width', ARENA_WIDTH)
         self.declare_parameter('arena_height', ARENA_HEIGHT)
         self.declare_parameter('path_wall_margin', PATH_WALL_MARGIN)
+        self.declare_parameter('safe_region', True)
+        self.declare_parameter('goal_wall_clearance', GOAL_WALL_CLEARANCE)
+        self.declare_parameter('corner_weight', CORNER_WEIGHT)
+        self.declare_parameter('corner_radius', CORNER_RADIUS)
         self.bot = self.get_parameter('bot_name').value
         self.odom_frame = self.get_parameter('odom_frame').value
         self.base_frame = self.get_parameter('base_frame').value
@@ -380,11 +483,24 @@ class PathPlanningNode(Node):
         self.start_y = self.get_parameter('robot_start_y').value
         self.start_yaw = self.get_parameter('robot_start_yaw').value
         self.cruise_speed = self.get_parameter('cruise_speed').value
+        self.pursuer_speed = self.get_parameter('pursuer_speed').value
+        self.evader_speed = self.get_parameter('evader_speed').value
+        self.w_max = self.get_parameter('w_max').value
+        self.half_sep = self.get_parameter('wheel_separation').value / 2.0
+        self.wheel_max = self.get_parameter('wheel_max').value
+        if not all(math.isfinite(x) and x > 0.0 for x in (
+                self.cruise_speed, self.pursuer_speed, self.evader_speed,
+                self.w_max, self.half_sep, self.wheel_max)):
+            raise ValueError('Speed and wheel parameters must be finite and positive')
         self.offset = self.get_parameter('controlled_point_offset').value
         self.arena_clip = self.get_parameter('arena_clip').value
         self.arena_width = self.get_parameter('arena_width').value
         self.arena_height = self.get_parameter('arena_height').value
         self.path_wall_margin = self.get_parameter('path_wall_margin').value
+        self.safe_region = self.get_parameter('safe_region').value
+        self.goal_wall_clearance = self.get_parameter('goal_wall_clearance').value
+        self.corner_weight = self.get_parameter('corner_weight').value
+        self.corner_radius = self.get_parameter('corner_radius').value
 
         self.opponent_position = None
         self.last_opponent_time = None
@@ -443,7 +559,13 @@ class PathPlanningNode(Node):
         self.game_state = msg.data
 
     def role_callback(self, msg):
+        if msg.data != self.role:
+            self.reset_reference()
         self.role = msg.data
+
+    def role_speed(self):
+        cap = self.pursuer_speed if self.role == "pursuer" else self.evader_speed
+        return min(self.cruise_speed, cap, self.wheel_max)
 
     def create_waypoint(self, x, y, yaw, stamp):
         # Every waypoint owns its header. ROS 2 Python messages store the object
@@ -541,8 +663,13 @@ class PathPlanningNode(Node):
             self.publish_empty(path)
             return
 
+        arena = None
+        if self.safe_region:
+            arena = (self.arena_width, self.arena_height, self.goal_wall_clearance,
+                     self.start_x, self.start_y, self.start_yaw,
+                     self.corner_weight, self.corner_radius)
         goal = calculate_goal(
-            robot_x, robot_y, opponent_x, opponent_y, self.role)
+            robot_x, robot_y, opponent_x, opponent_y, self.role, arena)
         if goal is None:
             self.publish_empty(path)
             return
@@ -584,11 +711,14 @@ class PathPlanningNode(Node):
             self.publish_pivot(path, now, robot_pose, goal)
             return
 
+        speed = self.role_speed()
         timed = time_parameterise(
             waypoints,
-            v0=self.reference_speed(now),
-            v_cruise=self.cruise_speed,
-            w_max=MAX_ANGULAR,
+            v0=min(self.reference_speed(now), speed),
+            v_cruise=speed,
+            w_max=self.w_max,
+            half_sep=self.half_sep,
+            wheel_max=self.wheel_max,
         )
         ts, xs, ys, thetas, vs = zip(*timed)
 

@@ -43,8 +43,8 @@ from std_msgs.msg import Float32
 # --------------------------------------------------------------------------- #
 
 # Arena size (meters). Arena spans x in [0, ARENA_WIDTH], y in [0, ARENA_HEIGHT].
-ARENA_WIDTH = 1.5     # TEST: 2x2 m arena centred on the robot (was 4.0, then 1.0)
-ARENA_LENGTH = 2.0    # TEST: (was 4.0, then 1.0)
+ARENA_WIDTH = 2.0     # TEST: 2x2 m arena centred on the robot (was 4.0, then 1.0)
+ARENA_LENGTH = 1.5    # TEST: (was 4.0, then 1.0)
 
 # Where this TurtleBot is placed relative to the arena boundaries (arena frame),
 # i.e. its pose at the moment its odometry reads (0, 0, 0).
