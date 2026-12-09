@@ -8,11 +8,13 @@ __pycache__/
 CLAUDE.md
 
 # Physical test recordings
+run1_*/
 v6_physical_*/
 v7_physical_*/
 recordings/
 *.db3
 *.mcap
+*.yaml
 
 # Local Python environment
 .venv/
