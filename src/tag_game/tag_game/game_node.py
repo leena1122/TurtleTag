@@ -128,9 +128,6 @@ class GameNode(Node):
         self.pub_role_b = self.create_publisher(String, f"{self.bot_b}/role", latched)
         self.pub_score = self.create_publisher(String, "game/score", latched)
         self.pub_tag = self.create_publisher(String, "game/tag_event", 10)
-        self.pub_action = self.create_publisher(String, f"{self.autonomous_bot}/maneuver", latched)
-        self.create_subscription(String, f"{self.autonomous_bot}/maneuver_result", self.on_result, 10)
-        self.create_subscription(Odometry, "odom", self.on_odom, qos_profile_sensor_data)
 
         self.pub_action = self.create_publisher(
             String, f"{self.autonomous_bot}/maneuver", latched)
@@ -451,17 +448,25 @@ class GameNode(Node):
 
 
     def do_tag(self):
-        tagger=self.pursuer
-        tagged=self.the_other(tagger)
-        self.score[tagger]+=1
-        self.get_logger().info(f'TAG! {tagger} tagged {tagged} at {self.latest_range:.2f} m')
-        self.pub_tag.publish(String(data=f'{tagger} tagged {tagged}'))
+        tagger = self.pursuer
+        tagged = self.the_other(tagger)
+        self.score[tagger] += 1
+        self.get_logger().info(
+            f"TAG! {tagger} tagged {tagged} at {self.latest_range:.2f} m  "
+            f"[{self.bot_a}:{self.score[self.bot_a]} {self.bot_b}:{self.score[self.bot_b]}]"
+        )
+        self.pub_tag.publish(String(data=f"{tagger} tagged {tagged}"))
+        self.play_sound(tagger, self.sound_tagger)
+        self.play_sound(tagged, self.sound_tagged)
         self.publish_score()
-        self.pursuer=tagged
-        self.post_tag=True
-        self.pending_winner=tagger if self.tags_to_win>0 and self.score[tagger]>=self.tags_to_win else None
-        self.tag_sounds=(tagger,tagged)
-        self.begin_action('spin',State.TAG)
+        self.set_state(State.TAG, f"{tagger} tagged {tagged}")
+
+        if self.tags_to_win > 0 and self.score[tagger] >= self.tags_to_win:
+            self.set_state(State.GAME_OVER, f"{tagger} wins")
+            return
+
+        self.pursuer = tagged
+        self.publish_roles()
 
 
 def main(args=None):
