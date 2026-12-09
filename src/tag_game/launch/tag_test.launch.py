@@ -11,13 +11,22 @@ Arena size and start pose go to every node that needs them, so they always
 agree. The start pose is where Tyler sits (arena frame) when its odometry
 reads zero, i.e. where it was when bringup started.
 """
-
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+
+from tag_game.motion_model import (
+    V_MAX, W_MAX, WHEEL_MAX, WHEEL_SEPARATION, OFFSET, K1, K2,
+    TURN_ANGLE, K_TURN, CONTROL_HZ, TAG_RADIUS, OPPONENT_CLEARANCE,
+    ARENA_WIDTH, ARENA_LENGTH, START_X, START_Y, START_YAW,
+    FOOTPRINT_RADIUS, BOUNDARY_BUFFER, HARD_WALL_MARGIN, TF_TIMEOUT,
+    NOMINAL_ACCEL, NOMINAL_ANGULAR_ACCEL, BRAKING_LATENCY, INNER_WHEEL_MIN,
+)
+from tag_game.path_planning_node import PlannerConfig
+
 
 BAG_TOPICS = [
     '/scan', '/odom', '/tf', '/tf_static',

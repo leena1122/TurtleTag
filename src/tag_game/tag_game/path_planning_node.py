@@ -44,6 +44,9 @@ Split of work: this node decides WHERE (game gate, goal, standoff) and WHEN
 """
 
 import math
+import time
+from dataclasses import dataclass
+from itertools import product
 
 import numpy as np
 import rclpy
@@ -104,22 +107,18 @@ WHEEL_SPEED_LIMIT = 0.22     # independent per-wheel limit; match actuator wheel
 
 
 def wrap_angle(angle):
-    return math.atan2(math.sin(angle), math.cos(angle))
+    return np.arctan2(np.sin(angle), np.cos(angle))
 
 
 def arena_to_odom(x, y, start_x, start_y, start_yaw):
-    """Transform a point from arena coordinates into odom coordinates."""
-    dx = x - start_x
-    dy = y - start_y
-    c = math.cos(start_yaw)
-    s = math.sin(start_yaw)
+    """Inverse of Sam's arena transform; accepts scalar or NumPy arrays."""
+    dx, dy = x - start_x, y - start_y
+    c, s = math.cos(start_yaw), math.sin(start_yaw)
     return c * dx + s * dy, -s * dx + c * dy
 
 
 def odom_to_arena(x, y, start_x, start_y, start_yaw):
-    """Transform a point from odom coordinates into arena coordinates."""
-    c = math.cos(start_yaw)
-    s = math.sin(start_yaw)
+    c, s = math.cos(start_yaw), math.sin(start_yaw)
     return start_x + c * x - s * y, start_y + s * x + c * y
 
 
@@ -453,11 +452,13 @@ def fillet_radius_for(turn_angle, v_cruise=V_CRUISE, w_max=MAX_ANGULAR):
 
 class PathPlanningNode(Node):
     def __init__(self):
+        if rclpy is None:
+            raise RuntimeError('ROS2 is required to run PathPlanningNode')
         super().__init__('path_planning_node')
-
         self.declare_parameter('bot_name', 'tyler')
         self.declare_parameter('odom_frame', 'odom')
         self.declare_parameter('base_frame', 'base_footprint')
+        self.declare_parameter('tf_timeout', TF_TIMEOUT)
         self.declare_parameter('robot_start_x', ROBOT_START_X)
         self.declare_parameter('robot_start_y', ROBOT_START_Y)
         self.declare_parameter('robot_start_yaw', ROBOT_START_YAW)
@@ -503,60 +504,106 @@ class PathPlanningNode(Node):
         self.corner_radius = self.get_parameter('corner_radius').value
 
         self.opponent_position = None
+        self.last_pose_time = None
         self.last_opponent_time = None
+        self.pose_stamp = None
+        self.opponent_stamp = None
+        self.velocity_estimator = PoseVelocity()
+        self.applied_cmd = None
+        self.applied_time = None
+        self.last_plan_time = None
+        self.measured_v = 0.0
+        self.measured_w = 0.0
         self.game_state = 'IDLE'
         self.role = 'idle'
-
-        # the previous trajectory, so the next one can start at its current speed
-        self.prev_t = None
-        self.prev_v = None
-        self.prev_start = None
+        self.last_game_change = None
 
         game_qos = QoSProfile(depth=1)
         game_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
-
-        # robot pose from TF, same as actuation_node
+        self.create_subscription(Twist, f'/{self.bot}/applied_cmd', self.command_callback, 10)
+        self.create_subscription(Odometry, 'odom', self.pose_callback, qos_profile_sensor_data)
+        self.create_subscription(PointStamped, 'opponent_position', self.opponent_callback, 10)
+        self.create_subscription(String, '/game/state', self.game_state_callback, game_qos)
+        self.create_subscription(String, f'/{self.bot}/role', self.role_callback, game_qos)
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
-
-        self.create_subscription(
-            PointStamped, 'opponent_position',
-            self.opponent_callback, 10)
-        self.create_subscription(
-            String, '/game/state', self.game_state_callback, game_qos)
-        self.create_subscription(
-            String, f'/{self.bot}/role', self.role_callback, game_qos)
-
         self.path_pub = self.create_publisher(Path, f'/{self.bot}/plan', 10)
-        self.create_timer(1.0 / PLANNING_RATE, self.planning_callback)
-        self.get_logger().info(f'Path planning node started for {self.bot}')
+        self.create_timer(1.0 / self.planning_rate, self.planning_callback)
+        self.get_logger().info(f'TurtleTag V7.0 planner for {self.bot}; arena '
+                               f'{self.cfg.arena_width:.2f} x {self.cfg.arena_length:.2f} m, '
+                               f'center inset={self.cfg.center_margin:.2f} m, '
+                               f'footprint={self.cfg.footprint_radius:.2f} m; recovery enabled. '
+                               'Verify physical calibration before movement.')
 
-    def get_pose(self):
-        """Look up odom -> base_footprint. Returns (x, y, yaw) or None."""
-        try:
-            tf = self.tf_buffer.lookup_transform(
-                self.odom_frame, self.base_frame, Time())
-        except tf2_ros.TransformException as e:
-            self.get_logger().warn(
-                f'no transform {self.odom_frame} -> {self.base_frame}: {e}',
-                throttle_duration_sec=2.0)
-            return None
-        t = tf.transform.translation
-        q = tf.transform.rotation
-        return t.x, t.y, yaw_from_quaternion(q.x, q.y, q.z, q.w)
+    @staticmethod
+    def stamp_seconds(msg_stamp, receipt):
+        stamp = float(msg_stamp.sec) + float(msg_stamp.nanosec)*1e-9
+        # Zero stamps occur in synthetic CLI messages. Use receipt time then.
+        return receipt if stamp == 0.0 else stamp
+
+    def pose_callback(self, msg):
+        if msg.header.frame_id != self.odom_frame:
+            self.robot_pose = None
+            return
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        if (not all(math.isfinite(a) for a in (p.x,p.y,q.x,q.y,q.z,q.w))
+                or q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w < 1e-8):
+            self.robot_pose = None
+            return
+        receipt = self.get_clock().now().nanoseconds*1e-9
+        stamp = self.stamp_seconds(msg.header.stamp, receipt)
+        if not -0.10 <= receipt-stamp <= self.sensor_timeout:
+            self.robot_pose = None
+            return
+        if self.pose_stamp is not None and stamp <= self.pose_stamp:
+            if receipt >= self.pose_stamp:  # duplicate/out-of-order
+                return
+            self.robot_pose = None  # clock reset: wait for fresh next message
+            self.pose_stamp = None
+            return
+        yaw = math.atan2(2.0*(q.w*q.z+q.x*q.y), 1.0-2.0*(q.y*q.y+q.z*q.z))
+        x, y = odom_to_arena(p.x,p.y,self.start_x,self.start_y,self.start_yaw)
+        self.robot_pose = np.array([x, y, float(wrap_angle(yaw+self.start_yaw))])
+        twist = self.velocity_estimator.update(stamp,p.x,p.y,yaw)
+        if twist is None:
+            self.robot_pose = None
+            return
+        self.measured_v, self.measured_w = twist
+        self.last_pose_time, self.pose_stamp = receipt, stamp
+
+    def command_callback(self,msg):
+        v,w=msg.linear.x,msg.angular.z
+        if all(map(math.isfinite,(v,w))):
+            self.applied_cmd=(v,w)
+            self.applied_time=self.get_clock().now().nanoseconds*1e-9
 
     def opponent_callback(self, msg):
         if msg.header.frame_id != 'arena':
             self.opponent_position = None
+            self.tracker.reset()
             return
-
-        self.opponent_position = arena_to_odom(
-            msg.point.x, msg.point.y,
-            self.start_x, self.start_y, self.start_yaw)
-        self.last_opponent_time = self.get_clock().now()
+        receipt = self.get_clock().now().nanoseconds*1e-9
+        stamp = self.stamp_seconds(msg.header.stamp, receipt)
+        if not -0.10 <= receipt-stamp <= self.sensor_timeout:
+            self.opponent_position = None
+            self.tracker.reset()
+            return
+        if self.tracker.stamp is not None and receipt < self.tracker.stamp - 0.10:
+            self.tracker.reset()
+        if self.tracker.update([msg.point.x, msg.point.y], stamp):
+            self.opponent_position = self.tracker.position.copy()
+            self.last_opponent_time, self.opponent_stamp = receipt, stamp
+        elif self.tracker.position is None:
+            self.opponent_position = None
 
     def game_state_callback(self, msg):
-        self.game_state = msg.data
+        if self.game_state != msg.data:
+            continuing=movement_allowed(self.game_state,self.role) and movement_allowed(msg.data,self.role)
+            self.game_state = msg.data
+            if not continuing:
+                self.planner.reset_strategy()
+                self.last_game_change = self.get_clock().now().nanoseconds*1e-9
+                self.empty_path()
 
     def role_callback(self, msg):
         if msg.data != self.role:
@@ -568,99 +615,73 @@ class PathPlanningNode(Node):
         return min(self.cruise_speed, cap, self.wheel_max)
 
     def create_waypoint(self, x, y, yaw, stamp):
-        # Every waypoint owns its header. ROS 2 Python messages store the object
-        # you assign instead of copying it, so sharing one Header between
-        # waypoints would give them all the same stamp.
         waypoint = PoseStamped()
         waypoint.header.frame_id = self.odom_frame
         waypoint.header.stamp = stamp
         waypoint.pose.position.x = float(x)
         waypoint.pose.position.y = float(y)
         waypoint.pose.position.z = 0.0
-        waypoint.pose.orientation.z = math.sin(yaw / 2.0)
-        waypoint.pose.orientation.w = math.cos(yaw / 2.0)
+        waypoint.pose.orientation.z = math.sin(yaw/2.0)
+        waypoint.pose.orientation.w = math.cos(yaw/2.0)
         return waypoint
 
-    # ------------------------------------------------------------------
-    # reference-speed bookkeeping (see module docstring)
-    # ------------------------------------------------------------------
-    def reference_speed(self, now):
-        """Speed the previous trajectory prescribes for the current time."""
-        if self.prev_t is None:
-            return 0.0
-        elapsed = (now - self.prev_start).nanoseconds * 1e-9
-        return float(np.interp(elapsed, self.prev_t, self.prev_v))
-
-    def reset_reference(self):
-        self.prev_t = None
-        self.prev_v = None
-        self.prev_start = None
-
-    def publish_empty(self, path):
-        self.reset_reference()
-        self.path_pub.publish(path)
-
-    def clip_to_arena(self, waypoints, offset):
-        """clip_path_to_arena with this node's arena (no-op if arena_clip is off)."""
-        if not self.arena_clip:
-            return waypoints, False
-        return clip_path_to_arena(
-            waypoints, offset, self.arena_width, self.arena_height,
-            self.start_x, self.start_y, self.start_yaw, self.path_wall_margin)
-
-    def publish_pivot(self, path, now, robot_pose, goal):
-        """Two waypoints with IDENTICAL stamps: actuation's untimed mode (turn in place
-        if the goal is far off its heading, then drive at the goal).
-
-        The straight line to the goal is cut where it leaves the arena, so the robot
-        drives at most up to the boundary (goal = its own position -> stay put)."""
-        robot_x, robot_y, robot_yaw = robot_pose
-        goal_x, goal_y, goal_yaw = goal
-        line = waypoints_from_vertices([(robot_x, robot_y), (goal_x, goal_y)])
-        line, clipped = self.clip_to_arena(line, 0.0)
-        if clipped:
-            goal_x, goal_y = line[-1][0], line[-1][1]
-            self.get_logger().warn(
-                "ARENA: goal moved back to the boundary", throttle_duration_sec=1.0)
-        self.reset_reference()
-        path.poses = [
-            self.create_waypoint(robot_x, robot_y, robot_yaw, now.to_msg()),
-            self.create_waypoint(goal_x, goal_y, goal_yaw, now.to_msg()),
-        ]
-        self.path_pub.publish(path)
-
-    # ------------------------------------------------------------------
-    def planning_callback(self):
-        now = self.get_clock().now()
+    def empty_path(self):
         path = Path()
-        path.header.stamp = now.to_msg()
         path.header.frame_id = self.odom_frame
+        path.header.stamp = self.get_clock().now().to_msg()
+        self.path_pub.publish(path)
 
-        if not can_move(self.game_state, self.role):
-            self.publish_empty(path)
+    def sensors_fresh(self, now):
+        if self.robot_pose is None or self.opponent_position is None:
+            return False
+        if not all(v is not None for v in (self.last_pose_time, self.last_opponent_time,
+                                           self.pose_stamp, self.opponent_stamp)):
+            return False
+        return (0.0 <= now-self.last_pose_time <= self.sensor_timeout
+                and 0.0 <= now-self.last_opponent_time <= self.sensor_timeout
+                and -0.10 <= now-self.pose_stamp <= self.sensor_timeout
+                and -0.10 <= now-self.opponent_stamp <= self.sensor_timeout)
+
+    def current_tf_pose(self, now):
+        """Same base pose source as actuator; reject stale transforms."""
+        try:
+            tf = self.tf_buffer.lookup_transform(self.odom_frame, self.base_frame, Time())
+        except tf2_ros.TransformException:
+            return None
+        stamp = tf.header.stamp.sec + tf.header.stamp.nanosec*1e-9
+        if not -0.10 <= now-stamp <= self.tf_timeout:
+            return None
+        p, q = tf.transform.translation, tf.transform.rotation
+        if not all(map(math.isfinite, (p.x,p.y,q.x,q.y,q.z,q.w))):
+            return None
+        if q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w < 1e-8:
+            return None
+        yaw = math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z))
+        x,y = odom_to_arena(p.x,p.y,self.start_x,self.start_y,self.start_yaw)
+        return np.array([x,y,float(wrap_angle(yaw+self.start_yaw))])
+
+    def planning_callback(self):
+        now = self.get_clock().now().nanoseconds*1e-9
+        if (not movement_allowed(self.game_state, self.role)
+                or self.count_publishers('/game/state') == 0
+                or self.count_publishers(f'/{self.bot}/role') == 0):
+            self.empty_path()
             return
-
-        robot_pose = self.get_pose()
-        if robot_pose is None or self.opponent_position is None:
-            self.publish_empty(path)
+        # Separate latched role and state messages can arrive a tick apart.
+        if self.last_game_change is not None and now-self.last_game_change < 0.10:
+            self.empty_path()
             return
-
-        opponent_age = (now - self.last_opponent_time).nanoseconds * 1e-9
-        if not 0.0 <= opponent_age <= SENSOR_TIMEOUT:
-
-            self.get_logger().warn(
-                f"STALE DATA: opponent_age={opponent_age:.3f}s",
-                throttle_duration_sec=0.5
-            )
-
-            self.publish_empty(path)
+        if not self.sensors_fresh(now):
+            self.planner.reset_strategy()
+            self.empty_path()
+            pose_age = float('inf') if self.last_pose_time is None else now-self.last_pose_time
+            opponent_age = float('inf') if self.last_opponent_time is None else now-self.last_opponent_time
+            self.get_logger().warn(f'STALE/INVALID DATA: pose_age={pose_age:.3f}s, '
+                                   f'opponent_age={opponent_age:.3f}s', throttle_duration_sec=0.5)
             return
-
-        robot_x, robot_y, robot_yaw = robot_pose
-        opponent_x, opponent_y = self.opponent_position
-        if not all(math.isfinite(value) for value in (
-                robot_x, robot_y, robot_yaw, opponent_x, opponent_y)):
-            self.publish_empty(path)
+        estimate = self.tracker.estimate(now)
+        if estimate is None:
+            self.empty_path()
             return
 
         arena = None
@@ -673,42 +694,23 @@ class PathPlanningNode(Node):
         if goal is None:
             self.publish_empty(path)
             return
-        goal_x, goal_y, goal_yaw = goal
-
-        # The curve is for the axle centre, which ends `offset` behind the goal.
-        end_x = goal_x - self.offset * math.cos(goal_yaw)
-        end_y = goal_y - self.offset * math.sin(goal_yaw)
-        # How far ahead of the robot the end point is along the pursue/flee direction.
-        # (Not its bearing from the robot: a robot that is not facing the opponent sees
-        # the end point at any angle, so a pursuer inside STANDOFF would not hold still.)
-        along = ((end_x - robot_x) * math.cos(goal_yaw)
-                 + (end_y - robot_y) * math.sin(goal_yaw))
-        bearing = wrap_angle(math.atan2(end_y - robot_y, end_x - robot_x) - robot_yaw)
-
-        if along < MIN_TRAJ_LENGTH or abs(bearing) > PIVOT_ANGLE:
-            # Hold still (goal reached or behind us), or pivot first: identical
-            # stamps select actuation's untimed goal tracking.
-            self.publish_pivot(path, now, robot_pose, goal)
+        start = time.perf_counter()
+        result = self.planner.plan(pose, opponent, velocity, self.role,
+                                   self.measured_v, self.measured_w, hold, self.start_yaw,
+                                   measured_opponent=self.opponent_position,
+                                   initial_cmd=self.applied_cmd if self.applied_time is not None and 0<=now-self.applied_time<0.25 else (self.measured_v,self.measured_w),
+                                   warm_shift=max(1,round((now-self.last_plan_time)/self.cfg.waypoint_dt)) if self.last_plan_time is not None else 1)
+        elapsed = time.perf_counter() - start
+        publish_time = self.get_clock().now()
+        if (elapsed > self.max_planning_time
+                or not self.sensors_fresh(publish_time.nanoseconds*1e-9)
+                or self.current_tf_pose(publish_time.nanoseconds*1e-9) is None):
+            self.empty_path()
+            self.get_logger().warn(f'Planning deadline or sensor/TF freshness failed ({elapsed*1000:.0f} ms); stopping.', throttle_duration_sec=0.5)
             return
-
-        waypoints = bezier_waypoints(
-            np.array([robot_x, robot_y]), robot_yaw, goal, self.offset)
-
-        # Stop at the arena boundary: cut the path where it would leave the arena.
-        # time_parameterise() ends every path at rest, so the robot brakes to a stop
-        # on the last point that is still inside.
-        n_before = len(waypoints)
-        waypoints, clipped = self.clip_to_arena(waypoints, self.offset)
-        if clipped:
-            self.get_logger().warn(
-                f"ARENA: path cut at the boundary ({len(waypoints)} of {n_before} points kept)",
-                throttle_duration_sec=1.0)
-        if len(waypoints) < 2:
-            # The curve leaves the arena right away (the robot is at a wall, facing it).
-            # Holding still would freeze it facing the wall even when the goal is inside,
-            # so use the pivot path: turn toward the goal, cut at the boundary if the
-            # goal itself is outside.
-            self.publish_pivot(path, now, robot_pose, goal)
+        if result is None:
+            self.empty_path()
+            self.get_logger().warn(self.planner.last_rejection, throttle_duration_sec=2.0)
             return
 
         speed = self.role_speed()
@@ -734,22 +736,28 @@ class PathPlanningNode(Node):
                 y + self.offset * math.sin(theta),
                 theta, stamp))
         self.path_pub.publish(path)
+        self.last_plan_time=now
+        self.get_logger().info(f'{self.role}: {result.feasible_count}/{result.candidate_count} feasible, '
+                               f'{elapsed*1000:.1f} ms, nominal min range '
+                               f'{result.nominal_min_distance:.2f} m, '
+                               f'route={None if self.planner.escape_goal is None else np.round(self.planner.escape_goal,2)}', throttle_duration_sec=2.0)
 
 
 def main(args=None):
+    if rclpy is None:
+        raise RuntimeError('Run inside the ROS2 environment')
     rclpy.init(args=args)
-    node = PathPlanningNode()
+    node = None
     try:
+        node = PathPlanningNode()
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        if rclpy.ok():
-            path = Path()
-            path.header.frame_id = node.odom_frame
-            path.header.stamp = node.get_clock().now().to_msg()
-            node.path_pub.publish(path)
-        node.destroy_node()
+        if node is not None:
+            if rclpy.ok():
+                node.empty_path()
+            node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
 
