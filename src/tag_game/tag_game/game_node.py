@@ -26,6 +26,14 @@ Calls (fire-and-forget, optional):
   <bot>/sound    (turtlebot3_msgs/srv/Sound)  buzzer, only for the bots in `sound_bots`:
                                               beeps when that bot tags, and when it is tagged
 
+Match flow and scoreboard (drafted with Claude):
+  "start" (or launch, with auto_start) -> COUNTDOWN (countdown_sec) -> HOLD -> PLAYING ...
+  The game clock (game_sec) runs while PLAYING, and during the first HOLD when the AI
+  bot is the evader (that is when it starts moving). It pauses for tag timeouts (TAG,
+  SEPARATING, the post-tag HOLD). The game always lasts game_sec; time up ends it: GAME_OVER,
+  and both robots spin (actuation_node / human_teleop). "stop" is a quiet abort -> IDLE.
+  The scoreboard is printed to this node's stdout, i.e. the launch terminal: a status
+  line every second, a banner on each tag and a summary at the end.
 """
 
 from enum import Enum
@@ -49,14 +57,24 @@ except ImportError:
     Sound = None
 
 
+# terminal colours for the scoreboard
+BOLD, RED, GREEN, YELLOW, RESET = "\033[1m", "\033[91m", "\033[92m", "\033[93m", "\033[0m"
+
+
+def mmss(seconds):
+    seconds = max(0, int(math.ceil(seconds)))
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
 class State(Enum):
     IDLE = "IDLE"              # waiting for "start"
+    COUNTDOWN = "COUNTDOWN"    # match announced, nobody moves yet
     HOLD = "HOLD"              # pursuer frozen, evader gets a head start, no tagging
     PLAYING = "PLAYING"        # pursuer chases, evader flees; tag checked here
     TAG = "TAG"                # a tag just landed
     SEPARATING = "SEPARATING"  # after a tag: wait until the bots are far enough apart
     RESETTING = "RESETTING"    # return to saved game start pose
-    GAME_OVER = "GAME_OVER"    # stopped, or a win condition was met
+    GAME_OVER = "GAME_OVER"    # game clock ran out (robots spin); "stop" -> IDLE
     ERROR = "ERROR"            # a fault (e.g. lost sensing); "start" clears it
 
 
@@ -77,7 +95,11 @@ class GameNode(Node):
         self.declare_parameter("range_timeout_sec", 10.0)   # watcher on sensing
         self.declare_parameter("reset_timeout", 90.0)
         self.declare_parameter("autonomous_bot", "tyler")
-        self.declare_parameter("tags_to_win", 0)           # 0 = endless
+        self.declare_parameter("game_sec", 120.0)          # game clock, s of play
+        self.declare_parameter("countdown_sec", 5.0)       # before each match
+        self.declare_parameter("auto_start", True)         # count down as soon as odom is fresh
+        self.declare_parameter("name_a", "Tyler")          # scoreboard names
+        self.declare_parameter("name_b", "Human")
         # buzzer on tag. Check the values your robots support with:
         #   ros2 interface show turtlebot3_msgs/srv/Sound
         self.declare_parameter("sound_enabled", True)
@@ -99,7 +121,9 @@ class GameNode(Node):
         self.separation_confirm_sec = g("separation_confirm_sec").value
         self.tick_hz = g("tick_hz").value
         self.range_timeout_sec = g("range_timeout_sec").value
-        self.tags_to_win = g("tags_to_win").value
+        self.game_sec = float(g("game_sec").value)
+        self.countdown_sec = float(g("countdown_sec").value)
+        self.auto_start_pending = bool(g("auto_start").value)
         self.reset_timeout = g("reset_timeout").value
         self.autonomous_bot = g("autonomous_bot").value
         if (self.autonomous_bot not in (self.bot_a, self.bot_b)
@@ -176,6 +200,14 @@ class GameNode(Node):
         self.after_tag = False      # True: the current HOLD follows a tag (short hold)
         self.apart_since = None     # when the bots were first seen far enough apart
 
+        # match clock + scoreboard
+        self.names = {self.bot_a: g("name_a").value, self.bot_b: g("name_b").value}
+        self.time_left = self.game_sec
+        self.last_tick = None       # for the clock's dt
+        self.tags = []              # [(game seconds, tagger, tagged)]
+        self.last_print = None      # last status line time
+        self.last_count = None      # last countdown number printed
+
         self.home_pose = None
         self.latest_pose = None
         self.pose_time = None
@@ -217,13 +249,15 @@ class GameNode(Node):
         self.state_since = self.now()
         self.publish_state()
         self.publish_roles()
+        self.print_status()   # scoreboard line on every in-game transition
 
     # publishing 
     def publish_state(self):
         self.pub_state.publish(String(data=self.state.value))
 
     def publish_roles(self):
-        if self.state in (State.HOLD, State.PLAYING, State.TAG, State.SEPARATING):
+        if self.state in (State.COUNTDOWN, State.HOLD, State.PLAYING, State.TAG,
+                          State.SEPARATING):
             evader = self.the_other(self.pursuer)
             roles = {self.pursuer: "pursuer", evader: "evader"}
         else:
@@ -350,32 +384,19 @@ class GameNode(Node):
         cmd = msg.data.strip().lower()
         if cmd == "start":
             if self.state in (State.IDLE, State.GAME_OVER, State.ERROR):
-                if not self.fresh_pose():
-                    self.get_logger().warn("Start refused: no fresh odometry to validate home.")
-                    return
-                self.cancel_action()
-                if self.home_pose is None and not self.home_invalid:
-                    # The arena calibration defines odom zero as the physical
-                    # starting mark. Never silently save an arbitrary mid-arena pose.
-                    if (self.fresh_pose() and math.hypot(*self.latest_pose[:2]) <= 0.05
-                            and abs(self.latest_pose[2]) <= 0.15):
-                        self.home_pose = (0.0, 0.0, 0.0)
-                        self.get_logger().info(f"Armed calibrated RESET target {self.home_pose}; start odom={self.latest_pose}")
-                    else:
-                        self.get_logger().warn(f"RESET not armed: first start must be at calibrated odom zero; actual={self.latest_pose}")
-                self.score = {self.bot_a: 0, self.bot_b: 0}
-                self.pursuer = self.first_pursuer
-                self.after_tag = False
-                self.publish_score()
-                self.set_state(State.HOLD, "start")
+                self.auto_start_pending = False
+                self.start_game()
             else:
                 self.get_logger().warn(
                     f"ignoring 'start': a game is already running ({self.state.value}). "
                     f"Send 'stop' first."
                 )
         elif cmd == "stop":
+            # quiet abort: no summary, no spin (GAME_OVER is kept for real game ends)
             self.cancel_action()
-            self.set_state(State.GAME_OVER, "stop command")
+            self.auto_start_pending = False
+            self.set_state(State.IDLE, "stop command")
+            print(f"\n{BOLD}Match stopped.{RESET} Send 'start' for a new one.", flush=True)
         elif cmd == "reset":
             if self.state == State.RESETTING:
                 return
@@ -391,12 +412,113 @@ class GameNode(Node):
         else:
             self.get_logger().warn(f"unknown command: '{cmd}' (start, stop, reset)")
 
+    # match flow
+    def start_game(self):
+        """Set up a new match (formerly the body of 'start') and begin the countdown."""
+        if not self.fresh_pose():
+            self.get_logger().warn("Start refused: no fresh odometry to validate home.")
+            return
+        self.cancel_action()
+        if self.home_pose is None and not self.home_invalid:
+            # The arena calibration defines odom zero as the physical
+            # starting mark. Never silently save an arbitrary mid-arena pose.
+            if (self.fresh_pose() and math.hypot(*self.latest_pose[:2]) <= 0.05
+                    and abs(self.latest_pose[2]) <= 0.15):
+                self.home_pose = (0.0, 0.0, 0.0)
+                self.get_logger().info(f"Armed calibrated RESET target {self.home_pose}; start odom={self.latest_pose}")
+            else:
+                self.get_logger().warn(f"RESET not armed: first start must be at calibrated odom zero; actual={self.latest_pose}")
+        self.score = {self.bot_a: 0, self.bot_b: 0}
+        self.pursuer = self.first_pursuer
+        self.after_tag = False
+        self.time_left = self.game_sec
+        self.tags = []
+        self.last_count = None
+        self.publish_score()
+        self.set_state(State.COUNTDOWN, "start")
+        a, b = self.names[self.bot_a], self.names[self.bot_b]
+        print(f"\n{BOLD}{'=' * 50}\n  MATCH: {a}  vs  {b}   ({mmss(self.game_sec)})\n"
+              f"  {self.names[self.pursuer]} chases first\n{'=' * 50}{RESET}", flush=True)
+
+    def end_game(self, reason):
+        """Real game end (time up): GAME_OVER (robots spin) + summary."""
+        self.set_state(State.GAME_OVER, reason)
+        a, b = self.bot_a, self.bot_b
+        sa, sb = self.score[a], self.score[b]
+        if sa == sb:
+            result = f"{YELLOW}DRAW{RESET}{BOLD}"
+        else:
+            result = f"{GREEN}WINNER: {self.names[a if sa > sb else b]}{RESET}{BOLD}"
+        lines = [f"GAME OVER  ({reason})", result,
+                 f"Final: {self.names[a]} {sa} - {sb} {self.names[b]}",
+                 f"Played: {mmss(self.game_sec - self.time_left)}",
+                 "Tags:" if self.tags else "Tags: none"]
+        lines += [f"  {mmss(t)}  {self.names[tagger]} caught {self.names[tagged]}"
+                  for t, tagger, tagged in self.tags]
+        print(f"\n{BOLD}{'#' * 50}\n" + "\n".join(f"  {s}" for s in lines)
+              + f"\n{'#' * 50}{RESET}\n", flush=True)
+
+    def clock_running(self):
+        """The game clock runs while PLAYING, and in the first HOLD if the AI evades."""
+        if self.state == State.PLAYING:
+            return True
+        return (self.state == State.HOLD and not self.after_tag
+                and self.pursuer != self.autonomous_bot)
+
+    def print_status(self):
+        """One scoreboard line: clock, state, names, roles, score."""
+        if self.state not in (State.HOLD, State.PLAYING, State.TAG, State.SEPARATING):
+            return
+        evader = self.the_other(self.pursuer)
+        a, b = self.bot_a, self.bot_b
+        role = {self.pursuer: "PURSUER", evader: "EVADER"}
+        mode = self.state.value if self.clock_running() else f"{self.state.value} (clock paused)"
+        print(f"[{mmss(self.time_left)} left] {mode:<26} | "
+              f"{self.names[a]} ({role[a]}) {self.score[a]} - {self.score[b]} "
+              f"{self.names[b]} ({role[b]})", flush=True)
+        self.last_print = self.now()
+
     def range_age(self):
         if self.last_range_time is None:
             return None
         return (self.now() - self.last_range_time).nanoseconds * 1e-9
 
     def tick(self):
+        now = self.now()
+        dt = 0.0 if self.last_tick is None else (now - self.last_tick).nanoseconds * 1e-9
+        self.last_tick = now
+
+        # launch -> countdown, as soon as there is odometry to arm home with
+        if self.auto_start_pending and self.state == State.IDLE:
+            if self.fresh_pose():
+                self.auto_start_pending = False
+                self.start_game()
+            else:
+                self.get_logger().warn("auto start: waiting for fresh odometry",
+                                       throttle_duration_sec=2.0)
+            return
+
+        if self.state == State.COUNTDOWN:
+            left = self.countdown_sec - self.elapsed()
+            if left <= 0.0:
+                print(f"{BOLD}{GREEN}  GO!{RESET}", flush=True)
+                self.set_state(State.HOLD, "countdown done")
+                return
+            count = int(math.ceil(left))
+            if count != self.last_count:
+                print(f"{BOLD}  Starting in {count}...{RESET}", flush=True)
+                self.last_count = count
+            return
+
+        if self.clock_running():
+            self.time_left -= dt
+            if self.time_left <= 0.0:
+                self.time_left = 0.0
+                self.end_game("time up")
+                return
+        if self.last_print is None or (now - self.last_print).nanoseconds * 1e-9 >= 1.0:
+            self.print_status()
+
         if self.state == State.RESETTING:
             if self.home_invalid:
                 self.cancel_action()
@@ -459,11 +581,15 @@ class GameNode(Node):
         self.play_sound(tagger, self.sound_tagger)
         self.play_sound(tagged, self.sound_tagged)
         self.publish_score()
+        self.tags.append((self.game_sec - self.time_left, tagger, tagged))
+        a, b = self.bot_a, self.bot_b
+        print(f"\n{BOLD}{RED}{'*' * 50}\n"
+              f"  TAG!!!  {self.names[tagger]} caught {self.names[tagged]}!\n"
+              f"  Score: {self.names[a]} {self.score[a]} - {self.score[b]} {self.names[b]}"
+              f"    ({mmss(self.time_left)} left)\n"
+              f"  Roles swap: {self.names[tagged]} now chases {self.names[tagger]}\n"
+              f"{'*' * 50}{RESET}\n", flush=True)
         self.set_state(State.TAG, f"{tagger} tagged {tagged}")
-
-        if self.tags_to_win > 0 and self.score[tagger] >= self.tags_to_win:
-            self.set_state(State.GAME_OVER, f"{tagger} wins")
-            return
 
         self.pursuer = tagged
         self.publish_roles()

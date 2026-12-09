@@ -44,7 +44,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from geometry_msgs.msg import Twist
 from std_msgs.msg import String
 
-from tag_game.common import can_move
+from tag_game.common import can_move, SPIN_SPEED, SPIN_SEC, GAME_STATES
 
 try:
     from rclpy.signals import SignalHandlerOptions
@@ -80,7 +80,7 @@ MAX_ANG_VEL = 2.84  # rad/s
 # States where the game decides who may move. Outside these (IDLE,
 # GAME_OVER, ERROR, RESETTING, or no game heard) driving is free, so you can
 # set up, reposition, or get out of Tyler's way during a reset.
-RULED_STATES = ('HOLD', 'SEPARATING', 'TAG', 'PLAYING')
+RULED_STATES = ('COUNTDOWN', 'HOLD', 'SEPARATING', 'TAG', 'PLAYING')
 
 
 def drive_limits(state, role, enforce_rules, normal, pursuer):
@@ -106,10 +106,16 @@ class GameListener(Node):
         latched.durability = DurabilityPolicy.TRANSIENT_LOCAL  # match game_node
         self.state = None
         self.role = None
+        self.spin_until = 0.0   # time.monotonic() deadline of the end-of-game spin
         self.create_subscription(String, '/game/state', self._on_state, latched)
         self.create_subscription(String, f'/{bot_name}/role', self._on_role, latched)
 
     def _on_state(self, msg):
+        # real game end (GAME_OVER straight after play): spin in sync with the AI
+        # bot (same SPIN_* as actuation_node). A latched GAME_OVER heard at startup
+        # (previous state None) does not spin.
+        if msg.data == 'GAME_OVER' and self.state in GAME_STATES:
+            self.spin_until = time.monotonic() + SPIN_SEC
         self.state = msg.data
 
     def _on_role(self, msg):
@@ -142,6 +148,7 @@ class HoldTeleop(Node):
         self.deadline = 0.0
         self.game = None        # GameListener, set in main()
         self.last_status = None
+        self.was_spinning = False
 
     # -- game info ---------------------------------------------------------
     def game_state(self):
@@ -170,6 +177,17 @@ class HoldTeleop(Node):
 
     def step(self, key):
         now = time.monotonic()
+        # end-of-game spin: ignore keys, spin, then one stop message
+        spinning = self.game is not None and now < self.game.spin_until
+        if spinning or self.was_spinning:
+            self.held_key = None
+            twist = Twist()
+            if spinning:
+                twist.angular.z = SPIN_SPEED
+            self.cmd_pub.publish(twist)
+            self.was_spinning = spinning
+            self.show_status(twist, None if spinning else self.limits())
+            return
         was_moving = self.held_key is not None
         limits = self.limits()
         if key:

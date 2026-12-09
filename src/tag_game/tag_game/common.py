@@ -7,6 +7,17 @@ apart on the game rule or on how yaw is computed.
 
 import math
 
+# End-of-game celebration: both robots spin in place at the same rate for the same
+# time, so they stay in sync (actuation_node for the AI bot, human_teleop for the
+# human bot). 2.0 rad/s -> each wheel 0.16 m/s, under the Burger's 0.22 m/s.
+SPIN_SPEED = 2.0                                  # rad/s
+SPIN_TURNS = 2
+SPIN_SEC = SPIN_TURNS * 2.0 * math.pi / SPIN_SPEED   # ~6.3 s
+
+# States in which a game is in progress. Entering GAME_OVER from one of these is a
+# real game end (time up), which triggers the spin.
+GAME_STATES = ("HOLD", "PLAYING", "TAG", "SEPARATING")
+
 
 def can_move(state, role):
     """

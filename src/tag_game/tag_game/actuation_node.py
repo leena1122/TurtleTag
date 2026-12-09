@@ -25,6 +25,8 @@ decides HOW (tracking, forward-only driving, speed limits). As a last line of
 defence it also stops on a stale/empty plan, missing pose or wrong frame.
 Moves only with a valid role in PLAYING, or as evader in HOLD (common.can_move).
 Drives forward only; turns in place when the goal is behind.
+On a real game end (GAME_OVER after play) it spins SPIN_TURNS turns, in sync with the
+human bot (spin drafted with Claude).
 Speed limits: |v| <= v_max, |omega| <= w_max, and the faster wheel <= wheel_max.
 Arena guard: stops whenever the plan leaves the arena, whatever planner made it
 (see path_stays_in_arena and the arena_* parameters).
@@ -39,6 +41,7 @@ from collections import deque
 import numpy as np
 
 import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
@@ -48,7 +51,8 @@ from nav_msgs.msg import Path, Odometry
 from sensor_msgs.msg import LaserScan
 import tf2_ros
 
-from tag_game.common import can_move, yaw_from_quaternion
+from tag_game.common import (can_move, yaw_from_quaternion,
+                             SPIN_SPEED, SPIN_SEC, GAME_STATES)
 
 
 # ---------------------------------------------------------------------------
@@ -441,6 +445,7 @@ class ActuationNode(Node):
         self.reset_settle_since = None
         self.reset_previous_cmd = (0., 0.)
         self.scan = None
+        self.spin_until = None      # end-of-game spin deadline
         self.create_timer(1.0 / float(self.control_hz), self.tick)
         self.get_logger().info(f"actuation_node up for {self.bot}.")
 
@@ -459,6 +464,11 @@ class ActuationNode(Node):
             if self.state == "RESETTING":
                 self.clear_reset()
                 self.stop()
+            # real game end (time up): celebration spin, in sync with the
+            # human bot (human_teleop uses the same SPIN_* from common.py). Only on
+            # a transition out of a game state, so a late start never spins.
+            if msg.data == "GAME_OVER" and self.state in GAME_STATES:
+                self.spin_until = self.get_clock().now() + Duration(seconds=SPIN_SEC)
             self.get_logger().warn(
                 f"STATE CHANGE: {self.state} -> {msg.data}"
             )
@@ -744,6 +754,11 @@ class ActuationNode(Node):
     def tick(self):
         if self.state == "RESETTING":
             self.reset_tick()
+            return
+        # 0. end-of-game spin (then the game gate below stops the robot)
+        if (self.state == "GAME_OVER" and self.spin_until is not None
+                and self.get_clock().now() < self.spin_until):
+            self.publish_cmd(0.0, SPIN_SPEED)
             return
         # 1. game gate + fresh plan
 
