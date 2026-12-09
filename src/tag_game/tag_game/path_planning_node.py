@@ -78,6 +78,11 @@ SAFE_CELL_SPACING = 0.05    # m; resolution of the safe-region search grid
 CORNER_WEIGHT = 0.8     # m; penalty for a cell sitting IN a corner (0 turns the weighting off)
 CORNER_RADIUS = 0.6     # m; the penalty fades out linearly to 0 this far from a corner
 
+# Anti-jitter for the evader's cell choice (see safe_region_goal). 0 turns each off.
+CELL_STICKINESS = 0.15  # m; keep last cycle's cell unless a new one scores this much higher
+TURN_WEIGHT = 0.05      # m per rad of turn needed to face a cell; near-ties go to the side
+                        # the robot already faces
+
 PATH_LENGTH = 0.5       # meters
 STANDOFF = 0.1          # meters; pursuer aims this far short of the opponent
 PLANNING_RATE = 10.0    # Hz
@@ -155,21 +160,33 @@ def clip_path_to_arena(waypoints, offset, width, height, start_x, start_y, start
 
 def safe_region_goal(robot, opponent, width, height, clearance,
                      max_length=PATH_LENGTH, spacing=SAFE_CELL_SPACING,
-                     corner_weight=CORNER_WEIGHT, corner_radius=CORNER_RADIUS):
+                     corner_weight=CORNER_WEIGHT, corner_radius=CORNER_RADIUS,
+                     heading=None, turn_weight=0.0,
+                     previous_cell=None, stickiness=0.0):
     """Goal for the evader: toward the safest cell it can reach before the opponent.
 
     robot, opponent: (x, y) in ARENA coordinates. The search grid covers the arena shrunk
     by `clearance` on every side. A cell is SAFE when the robot is closer to it than the
     opponent is (the robot gets there first); among the safe cells the one with the best
-    score wins, where score = distance from the opponent - corner penalty. The penalty is
-    `corner_weight` metres right in a corner of the arena and fades linearly to 0 at
-    `corner_radius` from it, so a corner cell must be that much farther from the opponent
-    than any other safe cell to be chosen. The goal is `max_length` from the robot toward
-    that cell, or the cell itself when it is nearer.
+    score wins, where score = distance from the opponent - corner penalty - turn penalty.
+    The corner penalty is `corner_weight` metres right in a corner of the arena and fades
+    linearly to 0 at `corner_radius` from it, so a corner cell must be that much farther
+    from the opponent than any other safe cell to be chosen. The goal is `max_length` from
+    the robot toward that cell, or the cell itself when it is nearer.
 
-    Returns (goal_x, goal_y) in arena coordinates (the robot's own position when it is
-    already on the best cell), or None when no cell is safe or the arena is smaller than
-    the clearance allows.
+    Anti-jitter (drafted with Claude; lab bag run1 showed the goal flipping ~150 deg
+    between two near-equal cells on 1-3 cm of opponent noise):
+      heading, turn_weight  heading = robot yaw in the arena frame. Each cell loses
+                  turn_weight metres per radian the robot must turn to face it, so a
+                  near-tie goes to the side the robot already faces (fewer pivots).
+      previous_cell, stickiness  The cell chosen last cycle (arena frame) is kept, if it
+                  is still safe, unless the best new cell scores more than `stickiness`
+                  metres higher. Both default to 0 = old behaviour.
+
+    Returns (goal_x, goal_y, cell) in arena coordinates: the goal (the robot's own position
+    when it is already on the chosen cell) and the chosen cell, to pass back as
+    previous_cell next cycle. Returns None when no cell is safe or the arena is smaller
+    than the clearance allows.
     """
     span_x = width - 2.0 * clearance
     span_y = height - 2.0 * clearance
@@ -180,40 +197,59 @@ def safe_region_goal(robot, opponent, width, height, clearance,
 
     rx, ry = robot
     ox, oy = opponent
+
+    def score_of(cx, cy):
+        """Score of one cell, or None if the opponent gets there first."""
+        to_robot = math.hypot(cx - rx, cy - ry)
+        to_opponent = math.hypot(cx - ox, cy - oy)
+        if to_robot >= to_opponent:
+            return None
+        score = to_opponent
+        if corner_weight > 0.0 and corner_radius > 0.0:
+            from_corner = math.hypot(min(cx, width - cx), min(cy, height - cy))
+            score -= corner_weight * max(0.0, 1.0 - from_corner / corner_radius)
+        if heading is not None and turn_weight > 0.0 and to_robot > 1e-6:
+            turn = math.atan2(cy - ry, cx - rx) - heading
+            score -= turn_weight * abs(math.atan2(math.sin(turn), math.cos(turn)))
+        return score
+
     best = None
     best_score = 0.0
     for i in range(nx + 1):
         cx = clearance + span_x * i / nx
         for j in range(ny + 1):
             cy = clearance + span_y * j / ny
-            to_robot = math.hypot(cx - rx, cy - ry)
-            to_opponent = math.hypot(cx - ox, cy - oy)
-            if to_robot >= to_opponent:
-                continue                          # the opponent gets there first
-            score = to_opponent
-            if corner_weight > 0.0 and corner_radius > 0.0:
-                from_corner = math.hypot(min(cx, width - cx), min(cy, height - cy))
-                score -= corner_weight * max(0.0, 1.0 - from_corner / corner_radius)
-            if best is None or score > best_score:
+            score = score_of(cx, cy)
+            if score is not None and (best is None or score > best_score):
                 best_score = score
                 best = (cx, cy)
     if best is None:
         return None
 
+    # keep last cycle's cell unless the new best is clearly better
+    if previous_cell is not None and stickiness > 0.0:
+        previous_score = score_of(*previous_cell)
+        if previous_score is not None and best_score <= previous_score + stickiness:
+            best = tuple(previous_cell)
+
     dx, dy = best[0] - rx, best[1] - ry
     distance = math.hypot(dx, dy)
     if distance < 1e-6:
-        return rx, ry
+        return rx, ry, best
     length = min(max_length, distance)
-    return rx + length * dx / distance, ry + length * dy / distance
+    return rx + length * dx / distance, ry + length * dy / distance, best
 
 
-def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role, arena=None):
-    """Return (goal_x, goal_y, goal_yaw), or None if no direction exists.
+def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role, arena=None,
+                   robot_yaw=None, turn_weight=0.0, previous_cell=None, stickiness=0.0):
+    """Return (goal_x, goal_y, goal_yaw, cell), or None if no direction exists.
 
     arena = (width, height, clearance, start_x, start_y, start_yaw, corner_weight,
     corner_radius) makes the EVADER head for the safest reachable cell (safe_region_goal) instead of straight away from the
     opponent; None (or no safe cell) keeps the straight-away goal.
+    cell is the safe cell chosen (arena frame), or None when no cell was used. Pass it
+    back as previous_cell next cycle; robot_yaw (odom frame), turn_weight and stickiness
+    are passed on to safe_region_goal (anti-jitter, see there).
     """
     dx = opponent_x - robot_x
     dy = opponent_y - robot_y
@@ -232,9 +268,13 @@ def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role, arena=None):
              corner_weight, corner_radius) = arena
             robot = odom_to_arena(robot_x, robot_y, start_x, start_y, start_yaw)
             opponent = odom_to_arena(opponent_x, opponent_y, start_x, start_y, start_yaw)
+            heading = None if robot_yaw is None else robot_yaw + start_yaw
             target = safe_region_goal(robot, opponent, width, height, clearance,
                                       corner_weight=corner_weight,
-                                      corner_radius=corner_radius)
+                                      corner_radius=corner_radius,
+                                      heading=heading, turn_weight=turn_weight,
+                                      previous_cell=previous_cell,
+                                      stickiness=stickiness)
             if target is not None:
                 goal_x, goal_y = arena_to_odom(target[0], target[1],
                                                start_x, start_y, start_yaw)
@@ -242,13 +282,13 @@ def calculate_goal(robot_x, robot_y, opponent_x, opponent_y, role, arena=None):
                 # already on the best cell: hold, keeping the straight-away direction
                 goal_yaw = (math.atan2(goal_y - robot_y, goal_x - robot_x)
                             if step > 1e-6 else math.atan2(dy, dx))
-                return goal_x, goal_y, goal_yaw
+                return goal_x, goal_y, goal_yaw, target[2]
     else:
         return None
 
     goal_x = robot_x + length * dx / distance
     goal_y = robot_y + length * dy / distance
-    return goal_x, goal_y, math.atan2(dy, dx)
+    return goal_x, goal_y, math.atan2(dy, dx), None
 
 
 ## Borrowed from lab 8 then modified
@@ -476,6 +516,8 @@ class PathPlanningNode(Node):
         self.declare_parameter('goal_wall_clearance', GOAL_WALL_CLEARANCE)
         self.declare_parameter('corner_weight', CORNER_WEIGHT)
         self.declare_parameter('corner_radius', CORNER_RADIUS)
+        self.declare_parameter('cell_stickiness', CELL_STICKINESS)
+        self.declare_parameter('turn_weight', TURN_WEIGHT)
         self.bot = self.get_parameter('bot_name').value
         self.odom_frame = self.get_parameter('odom_frame').value
         self.base_frame = self.get_parameter('base_frame').value
@@ -501,6 +543,9 @@ class PathPlanningNode(Node):
         self.goal_wall_clearance = self.get_parameter('goal_wall_clearance').value
         self.corner_weight = self.get_parameter('corner_weight').value
         self.corner_radius = self.get_parameter('corner_radius').value
+        self.cell_stickiness = self.get_parameter('cell_stickiness').value
+        self.turn_weight = self.get_parameter('turn_weight').value
+        self.safe_cell = None   # evader's chosen cell (arena frame), kept between cycles
 
         self.opponent_position = None
         self.last_opponent_time = None
@@ -561,6 +606,7 @@ class PathPlanningNode(Node):
     def role_callback(self, msg):
         if msg.data != self.role:
             self.reset_reference()
+            self.safe_cell = None
         self.role = msg.data
 
     def role_speed(self):
@@ -598,6 +644,7 @@ class PathPlanningNode(Node):
 
     def publish_empty(self, path):
         self.reset_reference()
+        self.safe_cell = None
         self.path_pub.publish(path)
 
     def clip_to_arena(self, waypoints, offset):
@@ -669,11 +716,14 @@ class PathPlanningNode(Node):
                      self.start_x, self.start_y, self.start_yaw,
                      self.corner_weight, self.corner_radius)
         goal = calculate_goal(
-            robot_x, robot_y, opponent_x, opponent_y, self.role, arena)
+            robot_x, robot_y, opponent_x, opponent_y, self.role, arena,
+            robot_yaw=robot_yaw, turn_weight=self.turn_weight,
+            previous_cell=self.safe_cell, stickiness=self.cell_stickiness)
         if goal is None:
             self.publish_empty(path)
             return
-        goal_x, goal_y, goal_yaw = goal
+        goal_x, goal_y, goal_yaw, self.safe_cell = goal
+        goal = (goal_x, goal_y, goal_yaw)
 
         # The curve is for the axle centre, which ends `offset` behind the goal.
         end_x = goal_x - self.offset * math.cos(goal_yaw)
