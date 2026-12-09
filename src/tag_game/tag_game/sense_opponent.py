@@ -70,6 +70,22 @@ class OpponentDetector(Node):
     def __init__(self):
         super().__init__('opponent_detector')
 
+        # Arena and start pose. Defaults are the constants above; the launch
+        # file overrides them so every node uses the same numbers.
+        self.declare_parameter('arena_width', ARENA_WIDTH)
+        self.declare_parameter('arena_height', ARENA_LENGTH)
+        self.declare_parameter('robot_start_x', ROBOT_START_X)
+        self.declare_parameter('robot_start_y', ROBOT_START_Y)
+        self.declare_parameter('robot_start_yaw', ROBOT_START_YAW)
+        self.declare_parameter('wall_margin', WALL_MARGIN)
+        g = self.get_parameter
+        self.width = g('arena_width').value
+        self.length = g('arena_height').value
+        self.start_x = g('robot_start_x').value
+        self.start_y = g('robot_start_y').value
+        self.start_yaw = g('robot_start_yaw').value
+        self.wall_margin = g('wall_margin').value
+
         # Init _pose
         self._pose = None
         self._pose_rx_time = None
@@ -91,11 +107,10 @@ class OpponentDetector(Node):
             2.0 * (q.w * q.z + q.x * q.y),
             1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
-        c, s = math.cos(ROBOT_START_YAW), math.sin(ROBOT_START_YAW)
-        x = ROBOT_START_X + c * p.x - s * p.y
-        y = ROBOT_START_Y + s * p.x + c * p.y
-        self._pose = (x, y, ROBOT_START_YAW + yaw_odom)
-        self._pose_rx_time = self.get_clock().now()
+        c, s = math.cos(self.start_yaw), math.sin(self.start_yaw)
+        x = self.start_x + c * p.x - s * p.y
+        y = self.start_y + s * p.x + c * p.y
+        self._pose = (x, y, self.start_yaw + yaw_odom)
 
     # ------------------------------------------------------------------ #
     # Lidar -> opponent position
@@ -129,8 +144,8 @@ class OpponentDetector(Node):
         ys = robot_y + ranges * np.sin(world_angles)
 
         # Keep only points inside the boundaries
-        inside = ((xs >= WALL_MARGIN) & (xs <= ARENA_WIDTH - WALL_MARGIN)
-                  & (ys >= WALL_MARGIN) & (ys <= ARENA_LENGTH - WALL_MARGIN))
+        inside = ((xs >= self.wall_margin) & (xs <= self.width - self.wall_margin)
+                  & (ys >= self.wall_margin) & (ys <= self.length - self.wall_margin))
         xs = xs[inside]
         ys = ys[inside]
 

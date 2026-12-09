@@ -1,17 +1,15 @@
 """
-tag_test.launch.py -- start the single-robot test stack with one command.
+tag_test.launch.py -- start Tyler's stack with one command.
 
-  ros2 launch tag_game tag_test.launch.py v_max:=0.1 record:=true bag:=run1
+  ros2 launch tag_game tag_test.launch.py game:=true robot_start_x:=0.2 robot_start_y:=0.2
 
 Starts sense_opponent, path_planning_node and actuation_node.
-  game:=true    also start game_node (send "start" on /game/command)
-  game:=false   (default) fake /game/state and /tyler/role from another terminal
+  game:=true    also start game_node (then send "start" on /game/command)
   record:=true  also record a rosbag named <bag>
 
-Robot bringup still runs on the robot itself. Fake state/role publishers are
-deliberately NOT started here: a launched publisher would fight a manual one.
-NOTE: sense_opponent's arena/start are hard-coded constants; keep them equal to
-robot_start_x/y below.
+Arena size and start pose go to every node that needs them, so they always
+agree. The start pose is where Tyler sits (arena frame) when its odometry
+reads zero, i.e. where it was when bringup started.
 """
 
 from launch import LaunchDescription
@@ -19,49 +17,81 @@ from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 BAG_TOPICS = [
     '/scan', '/odom', '/tf', '/tf_static',
     '/opponent_position', '/range_to_opponent',
     '/tyler/plan', '/cmd_vel', '/game/state', '/tyler/role',
+    '/game/command', '/game/tag_event', '/game/score',
 ]
+
+# name: (default, description)
+ARGS = {
+    'v_max':             ('0.2',  'top speed, m/s (evader)'),
+    'pursuer_v_max':     ('0.15', 'top speed while pursuing, m/s'),
+    'arena_width':       ('2.0',  'arena size along x, m'),
+    'arena_height':      ('1.5',  'arena size along y, m'),
+    'robot_start_x':     ('0.0',  'start x in arena frame, m'),
+    'robot_start_y':     ('0.0',  'start y in arena frame, m'),
+    'robot_start_yaw':   ('0.0',  'start heading vs arena +x, rad'),
+    'tag_radius':        ('0.3',  'range below this is a tag, m'),
+    'hold_sec':          ('6.0',  'evader head start at game start, s'),
+    'tag_hold_sec':      ('1.0',  'evader head start after a tag, s'),
+    'separation_factor': ('1.25', 'after a tag, wait until range >= this * tag_radius'),
+}
+
+
+def num(name):
+    """Launch argument as a float parameter (so '0' isn't passed as an int)."""
+    return ParameterValue(LaunchConfiguration(name), value_type=float)
 
 
 def generate_launch_description():
-    v_max = LaunchConfiguration('v_max')
-    start_x = LaunchConfiguration('robot_start_x')
-    start_y = LaunchConfiguration('robot_start_y')
-    game = LaunchConfiguration('game')
-    record = LaunchConfiguration('record')
-    bag = LaunchConfiguration('bag')
+    arena = {
+        'arena_width': num('arena_width'),
+        'arena_height': num('arena_height'),
+        'robot_start_x': num('robot_start_x'),
+        'robot_start_y': num('robot_start_y'),
+        'robot_start_yaw': num('robot_start_yaw'),
+    }
 
-    return LaunchDescription([
-        DeclareLaunchArgument('v_max', default_value='0.1',
-                              description='actuation speed cap, m/s'),
-        DeclareLaunchArgument('robot_start_x', default_value='1.0',
-                              description='robot start in arena frame (match sense_opponent)'),
-        DeclareLaunchArgument('robot_start_y', default_value='1.0',
-                              description='robot start in arena frame (match sense_opponent)'),
-        DeclareLaunchArgument('game', default_value='false',
-                              description='also start game_node'),
-        DeclareLaunchArgument('record', default_value='false',
-                              description='also record a rosbag'),
-        DeclareLaunchArgument('bag', default_value='run1',
-                              description='rosbag output folder name'),
+    return LaunchDescription(
+        [DeclareLaunchArgument(k, default_value=d, description=desc)
+         for k, (d, desc) in ARGS.items()]
+        + [
+            DeclareLaunchArgument('game', default_value='false',
+                                  description='also start game_node'),
+            DeclareLaunchArgument('record', default_value='false',
+                                  description='also record a rosbag'),
+            DeclareLaunchArgument('bag', default_value='run1',
+                                  description='rosbag output folder name'),
 
-        Node(package='tag_game', executable='sense_opponent',
-             output='screen', emulate_tty=True),
-        Node(package='tag_game', executable='path_planning_node',
-             output='screen', emulate_tty=True,
-             parameters=[{'robot_start_x': start_x, 'robot_start_y': start_y}]),
-        Node(package='tag_game', executable='actuation_node',
-             output='screen', emulate_tty=True,
-             parameters=[{'v_max': v_max}]),
+            Node(package='tag_game', executable='sense_opponent',
+                 output='screen', emulate_tty=True,
+                 parameters=[arena]),
+            Node(package='tag_game', executable='path_planning_node',
+                 output='screen', emulate_tty=True,
+                 parameters=[dict(arena,
+                                  cruise_speed=num('v_max'),
+                                  pursuer_cruise_speed=num('pursuer_v_max'))]),
+            Node(package='tag_game', executable='actuation_node',
+                 output='screen', emulate_tty=True,
+                 parameters=[dict(arena,
+                                  v_max=num('v_max'),
+                                  pursuer_v_max=num('pursuer_v_max'))]),
+            Node(package='tag_game', executable='game_node',
+                 output='screen', emulate_tty=True,
+                 condition=IfCondition(LaunchConfiguration('game')),
+                 parameters=[{
+                     'tag_radius': num('tag_radius'),
+                     'hold_sec': num('hold_sec'),
+                     'tag_hold_sec': num('tag_hold_sec'),
+                     'separation_factor': num('separation_factor'),
+                 }]),
 
-        Node(package='tag_game', executable='game_node',
-             output='screen', emulate_tty=True,
-             condition=IfCondition(game)),
-
-        ExecuteProcess(cmd=['ros2', 'bag', 'record', '-o', bag] + BAG_TOPICS,
-                       output='screen', condition=IfCondition(record)),
-    ])
+            ExecuteProcess(cmd=['ros2', 'bag', 'record', '-o', LaunchConfiguration('bag')]
+                           + BAG_TOPICS,
+                           output='screen',
+                           condition=IfCondition(LaunchConfiguration('record'))),
+        ])

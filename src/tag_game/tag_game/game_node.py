@@ -41,12 +41,13 @@ except ImportError:
 
 
 class State(Enum):
-    IDLE = "IDLE"            # waiting for "start"
-    HOLD = "HOLD"            # pursuer frozen, evader gets a head start, no tagging
-    PLAYING = "PLAYING"      # pursuer chases, evader flees; tag checked here
-    TAG = "TAG"              # a tag just landed
-    GAME_OVER = "GAME_OVER"  # stopped, or a win condition was met
-    ERROR = "ERROR"          # a fault (e.g. lost sensing); "start" clears it
+    IDLE = "IDLE"              # waiting for "start"
+    HOLD = "HOLD"              # pursuer frozen, evader gets a head start, no tagging
+    PLAYING = "PLAYING"        # pursuer chases, evader flees; tag checked here
+    TAG = "TAG"                # a tag just landed
+    SEPARATING = "SEPARATING"  # after a tag: wait until the bots are far enough apart
+    GAME_OVER = "GAME_OVER"    # stopped, or a win condition was met
+    ERROR = "ERROR"            # a fault (e.g. lost sensing); "start" clears it
 
 
 class GameNode(Node):
@@ -59,6 +60,9 @@ class GameNode(Node):
         self.declare_parameter("first_pursuer", "tyler")
         self.declare_parameter("tag_radius", 0.40)         # meters
         self.declare_parameter("hold_sec", 6.0)            # head start after start / each tag
+        self.declare_parameter("tag_hold_sec", 1.0)        # evader head start after each tag
+        self.declare_parameter("separation_factor", 1.25)  # after a tag, wait until range >= this * tag_radius
+        self.declare_parameter("separation_confirm_sec", 0.25)  # ...for this long (ignores one noisy reading)
         self.declare_parameter("tick_hz", 20.0)            # state-machine rate
         self.declare_parameter("range_timeout_sec", 10.0)   # watcher on sensing
         self.declare_parameter("tags_to_win", 0)           # 0 = endless
@@ -78,6 +82,9 @@ class GameNode(Node):
         self.first_pursuer = g("first_pursuer").value
         self.tag_radius = g("tag_radius").value
         self.hold_sec = g("hold_sec").value
+        self.tag_hold_sec = g("tag_hold_sec").value
+        self.separation_factor = g("separation_factor").value
+        self.separation_confirm_sec = g("separation_confirm_sec").value
         self.tick_hz = g("tick_hz").value
         self.range_timeout_sec = g("range_timeout_sec").value
         self.tags_to_win = g("tags_to_win").value
@@ -143,6 +150,8 @@ class GameNode(Node):
         self.last_range_time = None
         self.pursuer = self.first_pursuer
         self.score = {self.bot_a: 0, self.bot_b: 0}
+        self.after_tag = False      # True: the current HOLD follows a tag (short hold)
+        self.apart_since = None     # when the bots were first seen far enough apart
 
         self.publish_state()
         self.publish_roles()
@@ -182,7 +191,7 @@ class GameNode(Node):
         self.pub_state.publish(String(data=self.state.value))
 
     def publish_roles(self):
-        if self.state in (State.HOLD, State.PLAYING, State.TAG):
+        if self.state in (State.HOLD, State.PLAYING, State.TAG, State.SEPARATING):
             evader = self.the_other(self.pursuer)
             roles = {self.pursuer: "pursuer", evader: "evader"}
         else:
@@ -230,6 +239,7 @@ class GameNode(Node):
             if self.state in (State.IDLE, State.GAME_OVER, State.ERROR):
                 self.score = {self.bot_a: 0, self.bot_b: 0}
                 self.pursuer = self.first_pursuer
+                self.after_tag = False
                 self.publish_score()
                 self.set_state(State.HOLD, "start")
             else:
@@ -242,23 +252,48 @@ class GameNode(Node):
         else:
             self.get_logger().warn(f"unknown command: '{cmd}' (use 'start' or 'stop')")
 
-    # the state machine 
+    def range_age(self):
+        if self.last_range_time is None:
+            return None
+        return (self.now() - self.last_range_time).nanoseconds * 1e-9
+
     def tick(self):
         if self.state == State.HOLD:
-            if self.elapsed() >= self.hold_sec:
+            hold = self.tag_hold_sec if self.after_tag else self.hold_sec
+            if self.elapsed() >= hold:
                 self.set_state(State.PLAYING, "hold done")
 
         elif self.state == State.PLAYING:
-            if self.last_range_time is not None:
-                stale = (self.now() - self.last_range_time).nanoseconds * 1e-9
-                if stale > self.range_timeout_sec:
-                    self.set_state(State.ERROR, "lost sensing (range went stale)")
-                    return
+            age = self.range_age()
+            if age is not None and age > self.range_timeout_sec:
+                self.set_state(State.ERROR, "lost sensing (range went stale)")
+                return
             if self.latest_range is not None and self.latest_range < self.tag_radius:
                 self.do_tag()
 
         elif self.state == State.TAG:
-            self.set_state(State.HOLD, "evader head start")
+            self.apart_since = None
+            self.set_state(State.SEPARATING, "wait until far enough apart")
+
+        elif self.state == State.SEPARATING:
+            age = self.range_age()
+            if age is not None and age > self.range_timeout_sec:
+                self.set_state(State.ERROR, "lost sensing (range went stale)")
+                return
+            release = self.separation_factor * self.tag_radius
+            # only trust a reading taken after the tag, and less than 1 s old
+            fresh = (age is not None and age <= 1.0
+                     and self.last_range_time > self.state_since)
+            if fresh and self.latest_range >= release:
+                if self.apart_since is None:
+                    self.apart_since = self.now()
+                apart_for = (self.now() - self.apart_since).nanoseconds * 1e-9
+                if apart_for >= self.separation_confirm_sec:
+                    self.after_tag = True
+                    self.set_state(
+                        State.HOLD, f"{self.latest_range:.2f} m apart (>= {release:.2f} m)")
+            else:
+                self.apart_since = None
 
 
     def do_tag(self):
