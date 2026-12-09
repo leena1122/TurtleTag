@@ -34,14 +34,18 @@ Every other case publishes a zero Twist.
 
 import bisect
 import math
+import json
+from collections import deque
+import numpy as np
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, DurabilityPolicy
+from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from std_msgs.msg import String
 from geometry_msgs.msg import Twist
-from nav_msgs.msg import Path
+from nav_msgs.msg import Path, Odometry
+from sensor_msgs.msg import LaserScan
 import tf2_ros
 
 from tag_game.common import can_move, yaw_from_quaternion
@@ -175,6 +179,159 @@ def path_stays_in_arena(xs, ys, width, height, margin,
 
 
 # ---------------------------------------------------------------------------
+# Reset-only helpers ported from V7. Normal tracking is unchanged.
+# ---------------------------------------------------------------------------
+
+def wrap(a):
+    return math.atan2(math.sin(a),math.cos(a))
+
+
+class PoseVelocity:
+    def __init__(self, window=0.16):
+        self.window=window
+        self.samples=deque()
+
+    def update(self,t,x,y,yaw):
+        if not all(map(math.isfinite,(t,x,y,yaw))):
+            self.samples.clear(); return None
+        if self.samples:
+            t0,x0,y0,a0=self.samples[-1]
+            dt=t-t0
+            if dt<=0: return None
+            # Reject a teleport/reset, do not interpret it as motion.
+            if dt>0.45 or math.hypot(x-x0,y-y0)>0.025+0.45*dt or abs(wrap(yaw-a0))>0.12+4.5*dt:
+                self.samples.clear()
+            elif dt<0.008:
+                return None
+        self.samples.append((t,x,y,yaw))
+        while len(self.samples)>2 and t-self.samples[1][0]>=self.window:
+            self.samples.popleft()
+        if len(self.samples)<2 or t-self.samples[0][0]<0.08: return None
+        a=np.asarray(self.samples)
+        dt=np.diff(a[:,0]); da=np.arctan2(np.sin(np.diff(a[:,3])),np.cos(np.diff(a[:,3])))
+        mid=a[:-1,3]+da/2
+        forward=np.diff(a[:,1])*np.cos(mid)+np.diff(a[:,2])*np.sin(mid)
+        v=float(forward.sum()/dt.sum()); w=float(da.sum()/dt.sum())
+        if abs(v)>0.45 or abs(w)>4.5: return None
+        return v,w
+
+def advance_unicycle(poses, v, w, dt):
+    """Exact constant-twist integration (including straight and pivot motion)."""
+    poses = np.asarray(poses, dtype=float)
+    mid_angle = poses[..., 2] + 0.5*w*dt
+    travel = v*dt*np.sinc(w*dt/(2*np.pi))
+    out = poses.copy()
+    out[...,0] += travel*np.cos(mid_angle)
+    out[...,1] += travel*np.sin(mid_angle)
+    yaw = poses[...,2]+w*dt
+    out[...,2] = np.arctan2(np.sin(yaw),np.cos(yaw))
+    return out
+
+def scan_arc_safe(points,v,w,footprint,dt,latency,accel):
+    """Conservative sampled swept disk in current base coordinates.
+
+    Points must be fresh and transformed to base. Includes conservative
+    interpolation padding; does not detect objects missing from lidar plane.
+    """
+    points=np.asarray(points,dtype=float)
+    if points.ndim!=2 or points.shape[1]!=2 or not len(points) or not np.all(np.isfinite(points)):
+        return False
+    reserve=footprint+0.025
+    dur=dt+latency+abs(v)/(2*accel)
+    ts=np.linspace(0,dur, max(2,int(math.ceil(dur/0.025))+1))
+    poses=advance_unicycle(np.zeros((len(ts),3)),v,w,ts)
+    d=np.linalg.norm(points[None,:,:]-poses[:,None,:2],axis=-1)
+    padding=abs(v)*(ts[1]-ts[0])/2
+    return bool(np.all(d>=reserve+padding))
+
+class ReturnHome:
+    """V7 turn-drive-turn reset controller, without tag-spin behavior."""
+    def __init__(self, goal):
+        self.goal = np.asarray(goal, dtype=float)
+        if self.goal.shape != (3,) or not np.all(np.isfinite(self.goal)):
+            raise ValueError("invalid reset goal")
+        self.settled = 0
+        self.braked = False
+
+    def step(self, pose, twist):
+        x, y, a = pose
+        mv, mw = twist
+        quiet = abs(mv) < 0.025 and abs(mw) < 0.12
+        if not self.braked:
+            if not quiet:
+                return 0., 0., 'running'
+            self.braked = True
+        dx, dy = self.goal[:2] - np.array([x, y])
+        dist = math.hypot(dx, dy)
+        if dist > 0.025:
+            self.settled = 0
+            err = wrap(math.atan2(dy, dx) - a)
+            v = min(0.08, max(0.025, 0.65*dist))*max(0., math.cos(err))**3
+            if abs(err) > 0.65:
+                v = 0.
+            return v, max(-0.85, min(0.85, 2.*err)), 'running'
+        err = wrap(self.goal[2] - a)
+        if abs(err) > 0.07:
+            self.settled = 0
+            return 0., math.copysign(min(0.65, max(0.16, 1.8*abs(err))), err), 'running'
+        self.settled = self.settled + 1 if quiet else 0
+        return 0., 0., 'done' if self.settled >= 3 else 'running'
+
+
+def reset_wall_distances(pose, size):
+    x, y = pose[:2]
+    return np.array([x, y, size[0]-x, size[1]-y], dtype=float)
+
+
+def reset_wall_floor(pose, home, size, radius):
+    """Virtual game boundary, not a physical wall. Allow a calibrated home
+    near a virtual edge (including odom zero at a corner); do not reduce the
+    raw-LiDAR physical footprint. Recover inward if already close to an edge.
+    """
+    current = reset_wall_distances(pose, size)
+    target = reset_wall_distances(home, size)
+    if np.min(target) < -1e-8 or np.min(current) < -0.03:
+        return None
+    return np.minimum(np.minimum(radius, np.maximum(target, 0.)), current)
+
+
+def reset_wall_safe(pose, v, w, dt, latency, accel, size, floor):
+    """Check the swept center including braking. V7-style per-wall floor."""
+    duration = dt + latency + abs(v)/(2*accel)
+    # Exact extrema of a constant-twist arc occur at endpoints or when
+    # heading is a multiple of pi/2. Avoid sampling padding at t=0, which
+    # otherwise rejects even an inward recovery from an active boundary.
+    times = [0., duration]
+    if abs(w) > 1e-9:
+        lo, hi = sorted((pose[2], pose[2]+w*duration))
+        for k in range(math.ceil(lo/(math.pi/2)), math.floor(hi/(math.pi/2))+1):
+            t = (k*math.pi/2-pose[2])/w
+            if 0. < t < duration:
+                times.append(t)
+    states = advance_unicycle(np.broadcast_to(pose, (len(times), 3)), v, w, np.asarray(times))
+    return bool(np.all(np.array([reset_wall_distances(p, size) for p in states]) >= floor-1e-8))
+
+
+def reset_safe_command(v, w, safe):
+    """V7-style curvature-preserving backoff, then a safe pivot if needed.
+    Never return a command which has not passed both guards.
+    """
+    if safe(v, w):
+        return v, w
+    lo, hi = 0., 1.
+    for _ in range(12):
+        mid = (lo+hi)/2
+        if safe(v*mid, w*mid):
+            lo = mid
+        else:
+            hi = mid
+    if abs(v*lo) >= 0.01 and safe(v*lo, w*lo):
+        return v*lo, w*lo
+    if abs(w) >= 0.05 and safe(0., w):
+        return 0., w
+    return 0., 0.
+
+# ---------------------------------------------------------------------------
 # node
 # ---------------------------------------------------------------------------
 
@@ -190,7 +347,7 @@ class ActuationNode(Node):
         self.declare_parameter("l", 0.08)              # point offset, meters
         self.declare_parameter("v_max", 0.20)  # global cap
         self.declare_parameter("pursuer_speed", 0.16)
-        self.declare_parameter("evader_speed", 0.22)
+        self.declare_parameter("evader_speed", 0.2)
         self.declare_parameter("w_max", 2.0)
         self.declare_parameter("wheel_separation", 0.16)  # m between the wheels (Burger)
         self.declare_parameter("wheel_max", 0.22)         # m/s per wheel (Burger hardware cap)
@@ -209,6 +366,8 @@ class ActuationNode(Node):
         self.declare_parameter("robot_start_y", 0.0)
         self.declare_parameter("robot_start_yaw", 0.0)
 
+        self.declare_parameter("reset_footprint_radius", 0.15)
+        self.declare_parameter("reset_scan_timeout", 0.35)
         g = self.get_parameter
         self.bot = g("bot_name").value
         self.control_hz = g("control_hz").value
@@ -238,6 +397,12 @@ class ActuationNode(Node):
         self.start_y = g("robot_start_y").value
         self.start_yaw = g("robot_start_yaw").value
 
+        self.reset_footprint = g("reset_footprint_radius").value
+        self.scan_timeout = g("reset_scan_timeout").value
+        if not all(math.isfinite(x) and x > 0 for x in (
+                self.reset_footprint, self.scan_timeout, self.control_hz)):
+            raise ValueError("Invalid reset guard configuration")
+
         # must match game_node's latched QoS or a late start never sees role/state
         latched = QoSProfile(depth=1)
         latched.durability = DurabilityPolicy.TRANSIENT_LOCAL
@@ -250,6 +415,10 @@ class ActuationNode(Node):
         self.create_subscription(String, f"{self.bot}/role", self.on_role, latched)
         self.create_subscription(String, "game/state", self.on_state, latched)
         self.create_subscription(Path, f"{self.bot}/plan", self.on_plan, 10)
+        self.pub_result = self.create_publisher(String, f"{self.bot}/maneuver_result", 10)
+        self.create_subscription(String, f"{self.bot}/maneuver", self.on_maneuver, latched)
+        self.create_subscription(Odometry, "odom", self.on_reset_odom, qos_profile_sensor_data)
+        self.create_subscription(LaserScan, "scan", self.on_scan, qos_profile_sensor_data)
         # TF
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
@@ -259,6 +428,19 @@ class ActuationNode(Node):
         self.state = "IDLE"
         self.plan = None
         self.plan_rx_time = None
+        self.reset_request = {}
+        self.request_time = None
+        self.reset_id = None
+        self.reset_action = None
+        self.completed_ids = set()
+        self.reset_estimator = PoseVelocity()
+        self.reset_pose = None
+        self.reset_twist = None
+        self.reset_pose_time = None
+        self.reset_pose_stamp = None
+        self.reset_settle_since = None
+        self.reset_previous_cmd = (0., 0.)
+        self.scan = None
         self.create_timer(1.0 / float(self.control_hz), self.tick)
         self.get_logger().info(f"actuation_node up for {self.bot}.")
 
@@ -274,6 +456,9 @@ class ActuationNode(Node):
 
     def on_state(self, msg):
         if msg.data != self.state:
+            if self.state == "RESETTING":
+                self.clear_reset()
+                self.stop()
             self.get_logger().warn(
                 f"STATE CHANGE: {self.state} -> {msg.data}"
             )
@@ -290,6 +475,220 @@ class ActuationNode(Node):
             f"State: {self.state} | Role: {self.role}",
             throttle_duration_sec=0.5
         )
+
+    # Reset-specific callbacks and control; no second cmd_vel publisher.
+    def on_reset_odom(self, msg):
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        now = self.get_clock().now()
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
+        if (msg.header.frame_id != self.odom_frame
+                or not -0.10 <= now.nanoseconds*1e-9-stamp <= 0.30
+                or not all(map(math.isfinite, (p.x, p.y, q.x, q.y, q.z, q.w)))
+                or q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w < 1e-8):
+            self.reset_pose = None
+            self.reset_twist = None
+            self.reset_estimator = PoseVelocity()
+            return
+        yaw = yaw_from_quaternion(q.x, q.y, q.z, q.w)
+        self.reset_pose = (p.x, p.y, yaw)
+        self.reset_twist = self.reset_estimator.update(stamp, p.x, p.y, yaw)
+        self.reset_pose_time = now
+        self.reset_pose_stamp = stamp
+
+    def on_scan(self, msg):
+        self.scan = msg
+
+    def scan_points(self, pose):
+        scan=self.scan
+        if scan is None: return None
+        stamp=Time.from_msg(scan.header.stamp)
+        age=(self.get_clock().now().nanoseconds-stamp.nanoseconds)*1e-9
+        if not -0.10<=age<=self.scan_timeout: return None
+        r=np.asarray(scan.ranges,dtype=float)
+        if not len(r) or not math.isfinite(scan.angle_increment): return None
+        valid=np.isfinite(r)&(r>=scan.range_min)&(r<=scan.range_max)
+        if not np.any(valid): return None
+        angles=scan.angle_min+np.arange(len(r))*scan.angle_increment
+        xy=np.stack((r[valid]*np.cos(angles[valid]),r[valid]*np.sin(angles[valid])),axis=1)
+        try:
+            # Transform the scan at its acquisition time to odom, then to the
+            # current base pose; do not assume scan and base origins coincide.
+            tf=self.tf_buffer.lookup_transform(self.odom_frame,scan.header.frame_id,stamp)
+            t,q=tf.transform.translation,tf.transform.rotation
+            yaw=yaw_from_quaternion(q.x,q.y,q.z,q.w)
+            cs,sn=math.cos(yaw),math.sin(yaw)
+            world=xy@np.array([[cs,sn],[-sn,cs]])+np.array([t.x,t.y])
+            cs,sn=math.cos(pose[2]),math.sin(pose[2])
+            return (world-np.array(pose[:2]))@np.array([[cs,-sn],[sn,cs]])
+        except tf2_ros.TransformException:
+            # A newly arrived scan may be slightly newer than the latest TF.
+            # Use latest transform only if its time differs by at most 0.15 s.
+            try:
+                tf=self.tf_buffer.lookup_transform(self.odom_frame,scan.header.frame_id,Time())
+                if abs(tf.header.stamp.sec+tf.header.stamp.nanosec*1e-9-stamp.nanoseconds*1e-9)>0.15: return None
+                t,q=tf.transform.translation,tf.transform.rotation
+                yaw=yaw_from_quaternion(q.x,q.y,q.z,q.w)
+                cs,sn=math.cos(yaw),math.sin(yaw)
+                world=xy@np.array([[cs,sn],[-sn,cs]])+np.array([t.x,t.y])
+                cs,sn=math.cos(pose[2]),math.sin(pose[2])
+                return (world-np.array(pose[:2]))@np.array([[cs,-sn],[sn,cs]])
+            except tf2_ros.TransformException: return None
+
+    def clear_reset(self):
+        if self.reset_id is not None:
+            self.completed_ids.add(self.reset_id)
+        self.reset_id = None
+        self.reset_action = None
+        self.reset_settle_since = None
+        self.reset_previous_cmd = (0., 0.)
+
+    def on_maneuver(self, msg):
+        try:
+            req = json.loads(msg.data)
+        except (TypeError, ValueError):
+            req = {}
+        self.reset_request = req if isinstance(req, dict) else {}
+        self.request_time = self.get_clock().now()
+        if not self.reset_request and self.state == "RESETTING":
+            self.clear_reset()
+            self.stop()
+
+    def finish_reset(self, status, reason=""):
+        self.stop()
+        if self.reset_id is not None:
+            self.pub_result.publish(String(data=json.dumps({
+                "id": self.reset_id, "status": status, "reason": reason})))
+        self.clear_reset()
+
+    def reset_tf_pose(self):
+        """Same base pose as normal tracking, with reset-only freshness checks."""
+        try:
+            tf = self.tf_buffer.lookup_transform(self.odom_frame, self.base_frame, Time())
+        except tf2_ros.TransformException:
+            return None
+        age = (self.get_clock().now().nanoseconds-Time.from_msg(tf.header.stamp).nanoseconds)*1e-9
+        t, q = tf.transform.translation, tf.transform.rotation
+        if (not -0.10 <= age <= 0.30 or
+                not all(map(math.isfinite,(t.x,t.y,q.x,q.y,q.z,q.w))) or
+                q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w < 1e-8):
+            return None
+        return (t.x, t.y, yaw_from_quaternion(q.x,q.y,q.z,q.w))
+
+    def reset_stop(self):
+        self.reset_previous_cmd = (0., 0.)
+        self.stop()
+
+    def reset_tick(self):
+        now = self.get_clock().now()
+        req = self.reset_request
+        token = req.get("id")
+        if (self.count_publishers("game/state") == 0
+                or self.count_publishers(f"{self.bot}/maneuver") == 0
+                or self.request_time is None
+                or not 0 <= (now-self.request_time).nanoseconds*1e-9 <= 0.5
+                or req.get("kind") != "reset" or not isinstance(token, str)
+                or token in self.completed_ids):
+            self.reset_stop()
+            self.reset_settle_since = None
+            return
+        if self.reset_id != token:
+            self.clear_reset()
+            self.reset_stop()
+            self.reset_id = token
+            try:
+                self.reset_action = ReturnHome(req.get("pose"))
+                self.get_logger().info(f"RESET target (odom): {tuple(self.reset_action.goal)}")
+            except (TypeError, ValueError):
+                self.finish_reset("failed", "invalid reset goal")
+                return
+        if (self.reset_pose is None or self.reset_twist is None
+                or self.reset_pose_time is None
+                or not 0 <= (now-self.reset_pose_time).nanoseconds*1e-9 <= 0.30):
+            self.reset_stop()
+            self.reset_settle_since = None
+            return
+        pose = self.reset_tf_pose()
+        if (pose is None or math.hypot(pose[0]-self.reset_pose[0], pose[1]-self.reset_pose[1]) > 0.04
+                or abs(wrap(pose[2]-self.reset_pose[2])) > 0.15):
+            self.reset_stop()
+            self.reset_settle_since = None
+            self.get_logger().warn("RESET blocked: stale TF or TF/odom disagreement", throttle_duration_sec=1.0)
+            return
+        points = self.scan_points(pose)
+        if points is None:
+            self.reset_stop()
+            self.reset_settle_since = None
+            self.get_logger().warn("RESET blocked: no fresh scan/TF", throttle_duration_sec=1.0)
+            return
+        ax, ay = odom_to_arena(*pose[:2], self.start_x, self.start_y, self.start_yaw)
+        ap = (ax, ay, pose[2]+self.start_yaw)
+        goal = self.reset_action.goal
+        hx, hy = odom_to_arena(*goal[:2], self.start_x, self.start_y, self.start_yaw)
+        home = (hx, hy, goal[2]+self.start_yaw)
+        size = (self.arena_width, self.arena_height)
+        radius = self.reset_footprint
+        latency, accel = 0.15, 0.65
+        floor = reset_wall_floor(ap, home, size, radius)
+        if floor is None:
+            self.finish_reset("failed", "home/current pose outside virtual arena; check calibration")
+            return
+        mv, mw = self.reset_twist
+        def wall_ok(v, w, dt):
+            return reset_wall_safe(ap, v, w, dt, latency, accel, size, floor)
+        def lidar_ok(v, w, dt):
+            return scan_arc_safe(points, v, w, radius, dt, latency, accel)
+        if not wall_ok(mv, mw, 0.) or not lidar_ok(mv, mw, 0.):
+            self.reset_stop()
+            self.reset_settle_since = None
+            self.get_logger().warn(
+                f"RESET blocked: current motion wall_ok={wall_ok(mv,mw,0.)} lidar_ok={lidar_ok(mv,mw,0.)}",
+                throttle_duration_sec=1.0)
+            return
+        # Completion requires both pose representations to agree
+        # with the explicit target and distinct stationary odometry samples.
+        pos_err = math.hypot(goal[0]-pose[0], goal[1]-pose[1])
+        yaw_err = abs(wrap(goal[2]-pose[2]))
+        odom_err = math.hypot(goal[0]-self.reset_pose[0], goal[1]-self.reset_pose[1])
+        odom_yaw_err = abs(wrap(goal[2]-self.reset_pose[2]))
+        settled = (pos_err <= 0.025 and yaw_err <= 0.07 and odom_err <= 0.025
+                   and odom_yaw_err <= 0.07 and abs(mv)<0.025 and abs(mw)<0.12)
+        if settled:
+            self.reset_stop()
+            if self.reset_settle_since is None:
+                self.reset_settle_since = self.reset_pose_stamp
+            if self.reset_pose_stamp-self.reset_settle_since >= 0.25:
+                self.get_logger().info(f"RESET complete (odom): target={tuple(goal)}, actual={pose}, error={pos_err:.3f} m, yaw_error={yaw_err:.3f} rad")
+                self.finish_reset("done")
+            return
+        self.reset_settle_since = None
+        v, w, status = self.reset_action.step(pose, self.reset_twist)
+        # Do not trust the maneuver's internal completion counter alone.
+        if status == "done":
+            self.reset_stop()
+            return
+        v, w = clamp_twist(v, w, min(self.v_max, 0.08), self.w_max,
+                           self.half_sep, self.wheel_max)
+        dt = 1./self.control_hz
+        if abs(v)+abs(w)<1e-9:
+            self.reset_stop()
+            return
+        # V7 reset-only acceleration limit; zero translation for a pivot.
+        pv, pw = self.reset_previous_cmd
+        dv, dw = v-pv, w-pw
+        scale = max(1., abs(dv)/(0.65*dt), abs(dw)/(4.5*dt))
+        v, w = (0. if v == 0. else pv+dv/scale), pw+dw/scale
+        safe_v, safe_w = reset_safe_command(v, w, lambda u, r: wall_ok(u,r,dt) and lidar_ok(u,r,dt))
+        if abs(v)+abs(w)>1e-6 and abs(safe_v)+abs(safe_w)<1e-6:
+            self.reset_stop()
+            self.get_logger().warn(
+                f"RESET blocked: requested arc wall_ok={wall_ok(v,w,dt)} lidar_ok={lidar_ok(v,w,dt)}; pose={pose}, target={tuple(goal)}, nearest_scan={np.linalg.norm(points,axis=1).min():.3f} m",
+                throttle_duration_sec=1.0)
+            return
+        self.get_logger().info(
+            f"RETURN HOME: target={tuple(goal)}, pose={pose}, error={pos_err:.3f} m, yaw_error={yaw_err:.3f}, cmd=({safe_v:.3f},{safe_w:.3f})",
+            throttle_duration_sec=0.5)
+        self.reset_previous_cmd = (safe_v, safe_w)
+        self.publish_cmd(safe_v, safe_w)
 
     # checks
     def should_move(self):
@@ -343,6 +742,9 @@ class ActuationNode(Node):
 
     # control loop
     def tick(self):
+        if self.state == "RESETTING":
+            self.reset_tick()
+            return
         # 1. game gate + fresh plan
 
         if not self.should_move():

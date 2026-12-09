@@ -2,7 +2,7 @@
 """
 game_node.py -- the referee for Robot Tag.
 
-This node is a pure state machine. It takes in a single scalar `range_to_opponent`
+This node is a state machine. It takes in `range_to_opponent`
 (the distance between the two bots) plus manual commands, decides when a tag happens,
 swaps roles, and tells the rest of the system what mode to be in.
 
@@ -10,9 +10,12 @@ Interfaces
 ----------
 Subscribes:
   range_to_opponent (std_msgs/Float32)  distance between the two bots, meters
-  game/command      (std_msgs/String)   "start" | "stop"
+  game/command      (std_msgs/String)   "start" | "stop" | "reset"
+  odom              (nav_msgs/Odometry)  saved home pose
+  <bot>/maneuver_result (std_msgs/String) reset acknowledgement
 
 Publishes:
+  <bot>/maneuver (std_msgs/String)  JSON return-home request
   game/state     (std_msgs/String)  current state (see State enum)
   <bot_a>/role   (std_msgs/String)  "pursuer" | "evader" | "idle"
   <bot_b>/role   (std_msgs/String)  "pursuer" | "evader" | "idle"
@@ -26,10 +29,16 @@ Calls (fire-and-forget, optional):
 """
 
 from enum import Enum
+import json
+import math
+import uuid
+
+from tag_game.common import yaw_from_quaternion
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, DurabilityPolicy
+from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
+from nav_msgs.msg import Odometry
 from std_msgs.msg import String, Float32
 
 # TurtleBot3 buzzer service. Optional: if turtlebot3_msgs is not installed the game still
@@ -46,6 +55,7 @@ class State(Enum):
     PLAYING = "PLAYING"        # pursuer chases, evader flees; tag checked here
     TAG = "TAG"                # a tag just landed
     SEPARATING = "SEPARATING"  # after a tag: wait until the bots are far enough apart
+    RESETTING = "RESETTING"    # return to saved game start pose
     GAME_OVER = "GAME_OVER"    # stopped, or a win condition was met
     ERROR = "ERROR"            # a fault (e.g. lost sensing); "start" clears it
 
@@ -65,6 +75,8 @@ class GameNode(Node):
         self.declare_parameter("separation_confirm_sec", 0.25)  # ...for this long (ignores one noisy reading)
         self.declare_parameter("tick_hz", 20.0)            # state-machine rate
         self.declare_parameter("range_timeout_sec", 10.0)   # watcher on sensing
+        self.declare_parameter("reset_timeout", 90.0)
+        self.declare_parameter("autonomous_bot", "tyler")
         self.declare_parameter("tags_to_win", 0)           # 0 = endless
         # buzzer on tag. Check the values your robots support with:
         #   ros2 interface show turtlebot3_msgs/srv/Sound
@@ -88,6 +100,11 @@ class GameNode(Node):
         self.tick_hz = g("tick_hz").value
         self.range_timeout_sec = g("range_timeout_sec").value
         self.tags_to_win = g("tags_to_win").value
+        self.reset_timeout = g("reset_timeout").value
+        self.autonomous_bot = g("autonomous_bot").value
+        if (self.autonomous_bot not in (self.bot_a, self.bot_b)
+                or not math.isfinite(self.reset_timeout) or self.reset_timeout <= 0):
+            raise ValueError("Invalid reset configuration")
         self.sound_enabled = g("sound_enabled").value
         self.sound_bots = list(g("sound_bots").value)
         self.sound_service = g("sound_service").value
@@ -111,6 +128,12 @@ class GameNode(Node):
         self.pub_role_b = self.create_publisher(String, f"{self.bot_b}/role", latched)
         self.pub_score = self.create_publisher(String, "game/score", latched)
         self.pub_tag = self.create_publisher(String, "game/tag_event", 10)
+
+        self.pub_action = self.create_publisher(
+            String, f"{self.autonomous_bot}/maneuver", latched)
+        self.create_subscription(
+            String, f"{self.autonomous_bot}/maneuver_result", self.on_result, 10)
+        self.create_subscription(Odometry, "odom", self.on_odom, qos_profile_sensor_data)
 
         # subscribers
         self.create_subscription(Float32, "range_to_opponent", self.on_range, 10)
@@ -152,6 +175,15 @@ class GameNode(Node):
         self.score = {self.bot_a: 0, self.bot_b: 0}
         self.after_tag = False      # True: the current HOLD follows a tag (short hold)
         self.apart_since = None     # when the bots were first seen far enough apart
+
+        self.home_pose = None
+        self.latest_pose = None
+        self.pose_time = None
+        self.odom_stamp = None
+        self.home_invalid = False
+        self.action_id = None
+        self.action_payload = None
+        self.pub_action.publish(String(data="{}"))
 
         self.publish_state()
         self.publish_roles()
@@ -228,7 +260,88 @@ class GameNode(Node):
                  f"{self.bot_b}:{self.score[self.bot_b]}"
         ))
 
-    # callbacks 
+    # Return-home protocol ported from V7; the actuator alone writes cmd_vel.
+    def cancel_action(self):
+        self.action_id = None
+        self.action_payload = None
+        self.pub_action.publish(String(data="{}"))
+
+    def begin_reset(self):
+        self.action_id = uuid.uuid4().hex
+        self.action_payload = json.dumps({
+            "id": self.action_id, "kind": "reset", "pose": list(self.home_pose)
+        })
+        self.pub_action.publish(String(data=self.action_payload))
+        self.set_state(State.RESETTING, "return home")
+
+    def on_odom(self, msg):
+        if msg.header.frame_id != "odom":
+            self.pose_time = None
+            return
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        age = (self.now().nanoseconds * 1e-9
+               - (msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9))
+        if (not -0.10 <= age <= 0.30
+                or not all(map(math.isfinite, (p.x, p.y, q.x, q.y, q.z, q.w)))
+                or q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w < 1e-8):
+            self.pose_time = None
+            return
+        pose = (float(p.x), float(p.y), yaw_from_quaternion(q.x, q.y, q.z, q.w))
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec*1e-9
+        if self.home_pose is not None and self.latest_pose is not None and self.odom_stamp is not None:
+            dt = stamp-self.odom_stamp
+            if dt == 0.:
+                return
+            prev = self.latest_pose
+            angle = math.atan2(math.sin(pose[2]-prev[2]), math.cos(pose[2]-prev[2]))
+            if (dt < 0. or dt > 1.0 or math.hypot(pose[0]-prev[0],pose[1]-prev[1]) > 0.06+0.5*dt
+                    or abs(angle)>0.20+4.5*dt):
+                if not self.home_invalid:
+                    self.get_logger().warn("RESET home invalidated: odometry jump or gap; recalibrate before resetting")
+                self.home_invalid = True
+        self.latest_pose = pose
+        self.odom_stamp = stamp
+        self.pose_time = self.now()
+
+    def fresh_pose(self):
+        return (self.latest_pose is not None and self.pose_time is not None
+                and 0 <= (self.now() - self.pose_time).nanoseconds * 1e-9 <= 0.30)
+
+    def on_result(self, msg):
+        try:
+            result = json.loads(msg.data)
+        except (TypeError, ValueError):
+            return
+        if (not isinstance(result, dict) or self.state != State.RESETTING
+                or not self.action_id or result.get("id") != self.action_id):
+            return
+        if result.get("status") == "started":
+            return
+        self.cancel_action()
+        if result.get("status") != "done":
+            self.set_state(State.ERROR, "reset failed: " + str(result.get("reason", "unknown")))
+            return
+        if self.home_invalid or not self.fresh_pose():
+            self.set_state(State.ERROR, "reset completion not verified: odometry invalid")
+            return
+        x, y, yaw = self.latest_pose
+        hx, hy, hyaw = self.home_pose
+        error = math.hypot(x-hx,y-hy)
+        heading = abs(math.atan2(math.sin(yaw-hyaw),math.cos(yaw-hyaw)))
+        if error > 0.025 or heading > 0.07:
+            self.set_state(State.ERROR, f"reset completion rejected: error={error:.3f} m, yaw_error={heading:.3f} rad")
+            return
+        self.get_logger().info(f"Verified reset (odom): home={self.home_pose}, actual={self.latest_pose}")
+        self.score = {self.bot_a: 0, self.bot_b: 0}
+        self.pursuer = self.first_pursuer
+        self.after_tag = False
+        self.apart_since = None
+        self.latest_range = None
+        self.last_range_time = None
+        self.publish_score()
+        self.set_state(State.IDLE, "return home complete; send start when ready")
+
+    # callbacks
     def on_range(self, msg):
         self.latest_range = msg.data
         self.last_range_time = self.now()
@@ -237,6 +350,19 @@ class GameNode(Node):
         cmd = msg.data.strip().lower()
         if cmd == "start":
             if self.state in (State.IDLE, State.GAME_OVER, State.ERROR):
+                if not self.fresh_pose():
+                    self.get_logger().warn("Start refused: no fresh odometry to validate home.")
+                    return
+                self.cancel_action()
+                if self.home_pose is None and not self.home_invalid:
+                    # The arena calibration defines odom zero as the physical
+                    # starting mark. Never silently save an arbitrary mid-arena pose.
+                    if (self.fresh_pose() and math.hypot(*self.latest_pose[:2]) <= 0.05
+                            and abs(self.latest_pose[2]) <= 0.15):
+                        self.home_pose = (0.0, 0.0, 0.0)
+                        self.get_logger().info(f"Armed calibrated RESET target {self.home_pose}; start odom={self.latest_pose}")
+                    else:
+                        self.get_logger().warn(f"RESET not armed: first start must be at calibrated odom zero; actual={self.latest_pose}")
                 self.score = {self.bot_a: 0, self.bot_b: 0}
                 self.pursuer = self.first_pursuer
                 self.after_tag = False
@@ -248,9 +374,22 @@ class GameNode(Node):
                     f"Send 'stop' first."
                 )
         elif cmd == "stop":
+            self.cancel_action()
             self.set_state(State.GAME_OVER, "stop command")
+        elif cmd == "reset":
+            if self.state == State.RESETTING:
+                return
+            if self.home_pose is None or self.home_invalid:
+                self.get_logger().warn("No valid calibrated home; reset refused. Recalibrate and restart nodes.")
+                return
+            if not self.fresh_pose():
+                self.cancel_action()
+                self.set_state(State.ERROR, "reset needs fresh odometry")
+                return
+            self.cancel_action()
+            self.begin_reset()
         else:
-            self.get_logger().warn(f"unknown command: '{cmd}' (use 'start' or 'stop')")
+            self.get_logger().warn(f"unknown command: '{cmd}' (start, stop, reset)")
 
     def range_age(self):
         if self.last_range_time is None:
@@ -258,6 +397,18 @@ class GameNode(Node):
         return (self.now() - self.last_range_time).nanoseconds * 1e-9
 
     def tick(self):
+        if self.state == State.RESETTING:
+            if self.home_invalid:
+                self.cancel_action()
+                self.set_state(State.ERROR, "reset cancelled: odometry reference invalid")
+                return
+            if self.elapsed() > self.reset_timeout:
+                self.cancel_action()
+                self.set_state(State.ERROR, "return home timed out")
+                return
+            if self.action_payload:
+                self.pub_action.publish(String(data=self.action_payload))
+            return
         if self.state == State.HOLD:
             hold = self.tag_hold_sec if self.after_tag else self.hold_sec
             if self.elapsed() >= hold:
@@ -326,8 +477,11 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        if rclpy.ok():
+            node.cancel_action()
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

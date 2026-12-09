@@ -29,14 +29,15 @@ BAG_TOPICS = [
 # name: (default, description)
 ARGS = {
     'v_max':             ('0.2',  'top speed, m/s (evader)'),
-    'pursuer_v_max':     ('0.15', 'top speed while pursuing, m/s'),
+    'pursuer_speed':     ('0.15', 'top speed while pursuing, m/s'),
+    'evader_speed':      ('0.2',  'top speed while evading, m/s'),
     'arena_width':       ('2.0',  'arena size along x, m'),
     'arena_height':      ('1.5',  'arena size along y, m'),
     'robot_start_x':     ('0.0',  'start x in arena frame, m'),
     'robot_start_y':     ('0.0',  'start y in arena frame, m'),
     'robot_start_yaw':   ('0.0',  'start heading vs arena +x, rad'),
     'tag_radius':        ('0.3',  'range below this is a tag, m'),
-    'hold_sec':          ('6.0',  'evader head start at game start, s'),
+    'hold_sec':          ('3.0',  'evader head start at game start, s'),
     'tag_hold_sec':      ('1.0',  'evader head start after a tag, s'),
     'separation_factor': ('1.25', 'after a tag, wait until range >= this * tag_radius'),
 }
@@ -60,7 +61,7 @@ def generate_launch_description():
         [DeclareLaunchArgument(k, default_value=d, description=desc)
          for k, (d, desc) in ARGS.items()]
         + [
-            DeclareLaunchArgument('game', default_value='false',
+            DeclareLaunchArgument('game', default_value='true',
                                   description='also start game_node'),
             DeclareLaunchArgument('record', default_value='false',
                                   description='also record a rosbag'),
@@ -74,12 +75,14 @@ def generate_launch_description():
                  output='screen', emulate_tty=True,
                  parameters=[dict(arena,
                                   cruise_speed=num('v_max'),
-                                  pursuer_cruise_speed=num('pursuer_v_max'))]),
+                                  pursuer_speed=num('pursuer_speed'),
+                                  evader_speed=num('evader_speed'))]),
             Node(package='tag_game', executable='actuation_node',
                  output='screen', emulate_tty=True,
                  parameters=[dict(arena,
                                   v_max=num('v_max'),
-                                  pursuer_v_max=num('pursuer_v_max'))]),
+                                  pursuer_speed=num('pursuer_speed'),
+                                  evader_speed=num('evader_speed'))]),
             Node(package='tag_game', executable='game_node',
                  output='screen', emulate_tty=True,
                  condition=IfCondition(LaunchConfiguration('game')),
