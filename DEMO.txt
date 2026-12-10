@@ -28,8 +28,7 @@ export ROS_DOMAIN_ID="human"#
 ros2 run tag_game human_teleop --ros-args -p game_domain_id:="$TYLER_DOMAIN" 
 
 # Launch game
-ros2 launch tag_game tag_test.launch.py \
-    game:=true player:=Human game_sec:=75.0 quiet:=true
+ros2 launch tag_game tag_test.launch.py
 
 # Game controls
 # Start / restart
