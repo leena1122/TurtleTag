@@ -95,7 +95,7 @@ class GameNode(Node):
         self.declare_parameter("range_timeout_sec", 10.0)   # watcher on sensing
         self.declare_parameter("reset_timeout", 90.0)
         self.declare_parameter("autonomous_bot", "tyler")
-        self.declare_parameter("game_sec", 120.0)          # game clock, s of play
+        self.declare_parameter("game_sec", 75.0)          # game clock, s of play
         self.declare_parameter("countdown_sec", 5.0)       # before each match
         self.declare_parameter("auto_start", True)         # count down as soon as odom is fresh
         self.declare_parameter("name_a", "Tyler")          # scoreboard names

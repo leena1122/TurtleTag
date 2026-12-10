@@ -363,7 +363,7 @@ class ActuationNode(Node):
         # arena guard: stop if the plan leaves the arena. Keep these identical to
         # sense_opponent.py and the planner (the start pose places odom in the arena).
         self.declare_parameter("arena_guard", False) # THIS SHIT SUCKS KEEP IT FALSE
-        self.declare_parameter("arena_width", 1.5)      # m
+        self.declare_parameter("arena_width", 2.0)      # m
         self.declare_parameter("arena_height", 2.0)     # m
         self.declare_parameter("arena_margin", 0.0)    # m; plan must stay this far from every wall
         self.declare_parameter("robot_start_x", 0.0)

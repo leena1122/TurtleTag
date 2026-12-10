@@ -34,10 +34,10 @@ BAG_TOPICS = [
 # name: (default, description)
 ARGS = {
     'v_max':             ('0.2',  'top speed, m/s (evader)'),
-    'pursuer_speed':     ('0.15', 'top speed while pursuing, m/s'),
+    'pursuer_speed':     ('0.16', 'top speed while pursuing, m/s'),
     'evader_speed':      ('0.2',  'top speed while evading, m/s'),
     'arena_width':       ('2.0',  'arena size along x, m'),
-    'arena_height':      ('1.5',  'arena size along y, m'),
+    'arena_height':      ('2.0',  'arena size along y, m'),
     'robot_start_x':     ('0.0',  'start x in arena frame, m'),
     'robot_start_y':     ('0.0',  'start y in arena frame, m'),
     'robot_start_yaw':   ('0.0',  'start heading vs arena +x, rad'),
@@ -45,7 +45,7 @@ ARGS = {
     'hold_sec':          ('3.0',  'evader head start at game start, s'),
     'tag_hold_sec':      ('1.0',  'evader head start after a tag, s'),
     'separation_factor': ('1.25', 'after a tag, wait until range >= this * tag_radius'),
-    'game_sec':          ('120.0', 'game clock, s of play'),
+    'game_sec':          ('75.0', 'game clock, s of play'),
     'countdown_sec':     ('5.0',  'countdown before each match, s'),
     'cell_stickiness':   ('0.15', 'evader keeps its cell unless a new one is this much better, m'),
     'turn_weight':       ('0.05', 'evader prefers cells it already faces, m per rad'),

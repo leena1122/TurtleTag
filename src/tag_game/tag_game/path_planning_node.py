@@ -68,7 +68,7 @@ ROBOT_START_YAW = 0.0
 # height). Keep identical to actuation_node's arena_width/arena_height and
 # sense_opponent.py (override: arena_width, arena_height).
 ARENA_WIDTH = 2.0       # m
-ARENA_HEIGHT = 1.5      # m
+ARENA_HEIGHT = 2.0      # m
 PATH_WALL_MARGIN = 0.03 # m; paths are cut where they come closer than this to a wall
                         # (robot radius ~9 cm + a little).
 
@@ -91,7 +91,7 @@ SENSOR_TIMEOUT = 10.0    # seconds since opponent message reception (lidar ~5 Hz
 ## Lab 8 constraints
 V_CRUISE = 0.20          # global cap; match actuation_node v_max
 PURSUER_SPEED = 0.16    # m/s, role-specific cap
-EVADER_SPEED = 0.22     # m/s, role-specific cap (still bounded by global cap)
+EVADER_SPEED = 0.2     # m/s, role-specific cap (still bounded by global cap)
 V_MIN = 0.04            # floor, or a polyline corner stops the clock dead
 A_MAX = 5.0
 MAX_ANGULAR = 2.0
