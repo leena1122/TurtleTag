@@ -1,0 +1,60 @@
+# Copy and paste only the command section you need into the indicated terminal.
+
+# TurtleTag Demo Commands
+
+# Place Tyler at starting pose before bringup.
+# Build (once, before demo)
+distrobox enter ros2
+cd ~/TurtleTag
+colcon build
+
+# Source install in every terminal once
+source install/setup.bash
+
+# Robot bringup
+ssh "ROBOT_NAME@ROBOT_NAME"
+password: ROBOT_NAME2025
+echo $ROS_DOMAIN_ID
+ros2 launch turtlebot3_bringup robot.launch.py
+
+# Workstation setup
+# Enter your usual ROS environment first (distrobox, build, source).
+
+# Set new ros domain id
+export ROS_DOMAIN_ID=#
+
+# Human teleop controller
+export ROS_DOMAIN_ID="human"#
+ros2 run tag_game human_teleop --ros-args -p game_domain_id:="$TYLER_DOMAIN" 
+
+# Launch game
+ros2 launch tag_game tag_test.launch.py \
+    game:=true player:=Human game_sec:=75.0 quiet:=true
+
+# Game controls
+# Start / restart
+ros2 topic pub --once /game/command std_msgs/msg/String "{data: 'start'}"
+
+# Stop
+ros2 topic pub --once /game/command std_msgs/msg/String "{data: 'stop'}"
+
+# Return Tyler home (optional; clear path and valid calibration)
+ros2 topic pub --once /game/command std_msgs/msg/String "{data: 'reset'}"
+
+
+# Information & Troubleshooting
+ros2 node list
+ros2 topic list
+ros2 topic echo /opponent_position --once
+ros2 topic echo /range_to_opponent --once
+ros2 topic echo /tyler/plan --once
+ros2 topic echo /cmd_vel --once
+ros2 topic info /cmd_vel -v
+ros2 topic echo /game/state --once --qos-durability transient_local
+ros2 topic echo /tyler/role --once --qos-durability transient_local
+ros2 run tf2_ros tf2_echo odom base_footprint
+ros2 topic echo /odom --once --qos-reliability best_effort
+ros2 topic echo /scan --once --qos-reliability best_effort
+
+# Shutdown
+# Send stop, press Space in human teleop, and confirm both robots are stationary. Press Ctrl+C in Terminals 4, 5, then 1 and 2; run exit in each SSH terminal.
