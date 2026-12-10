@@ -17,6 +17,9 @@ password: ROBOT_NAME2025
 echo $ROS_DOMAIN_ID
 ros2 launch turtlebot3_bringup robot.launch.py
 
+Human turtlebot computer: 23
+Autonomous turtlebot computer: 24
+
 # Workstation setup
 # Enter your usual ROS environment first (distrobox, build, source).
 
